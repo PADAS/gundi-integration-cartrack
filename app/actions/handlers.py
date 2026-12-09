@@ -28,7 +28,7 @@ from app.services.url_policy import validate_outbound_url
 from app.services.utils import find_config_for_action
 from . import client
 from .client import CartrackBadResponse, CartrackError, CartrackRequestRejected, RouteItem
-from .configurations import AuthenticateConfig, PullObservationsConfig
+from .configurations import DEFAULT_SUBJECT_TYPE, AuthenticateConfig, PullObservationsConfig
 from .core import action_title
 
 logger = logging.getLogger(__name__)
@@ -252,7 +252,8 @@ async def action_pull_observations(integration: Integration, action_config: Pull
         return {"skipped": "A previous pull for this integration is still running."}
     try:
         return await _pull_observations(integration_id, base_url, username, password,
-                                        lookback_minutes=action_config.lookback_minutes)
+                                        lookback_minutes=action_config.lookback_minutes,
+                                        subject_type=action_config.subject_type)
     finally:
         try:
             # The lock holds no owner, so only release it while it cannot expire before the delete is
@@ -273,11 +274,12 @@ async def action_pull_observations(integration: Integration, action_config: Pull
 
 
 async def _pull_observations(integration_id: str, base_url: str, username: str, password: str, *,
-                             lookback_minutes: int) -> dict:
+                             lookback_minutes: int, subject_type: str = DEFAULT_SUBJECT_TYPE) -> dict:
     end_at = datetime.now(tz=timezone.utc) - SETTLE_MARGIN
     puller = _ObservationsPuller(integration_id=integration_id, base_url=base_url, username=username,
                                  password=password, end_at=end_at,
-                                 lookback_limit=end_at - timedelta(minutes=lookback_minutes))
+                                 lookback_limit=end_at - timedelta(minutes=lookback_minutes),
+                                 subject_type=subject_type)
     # Only CarTrack's failures are mapped here. Errors from sending to Gundi pass through unchanged,
     # so they are not reported as CarTrack being unreachable.
     try:
@@ -319,8 +321,9 @@ class _ObservationsPuller:
     """One run of pull_observations for one integration."""
 
     def __init__(self, *, integration_id: str, base_url: str, username: str, password: str,
-                 end_at: datetime, lookback_limit: datetime):
+                 end_at: datetime, lookback_limit: datetime, subject_type: str = DEFAULT_SUBJECT_TYPE):
         self.integration_id = integration_id
+        self.subject_type = subject_type
         self.base_url = base_url
         self.username = username
         self.password = password
@@ -425,7 +428,8 @@ class _ObservationsPuller:
         route_items = sorted(route_items, key=lambda item: item.o_event_ts)
         for start in range(0, len(route_items), OBSERVATIONS_BATCH_SIZE):
             batch = route_items[start:start + OBSERVATIONS_BATCH_SIZE]
-            observations = [_to_observation(registration=registration, vehicle_id=vehicle_id, route_item=item)
+            observations = [_to_observation(registration=registration, vehicle_id=vehicle_id, route_item=item,
+                                            subject_type=self.subject_type)
                             for item in batch]
             await send_observations_to_gundi(observations=observations, integration_id=self.integration_id)
             # Up to the batch's newest time, unless the next batch holds another position at that time
@@ -712,13 +716,15 @@ def _unique_positions(items: List[RouteItem]) -> List[RouteItem]:
                   key=lambda i: i.o_event_ts)
 
 
-def _to_observation(*, registration: str, vehicle_id: Optional[str], route_item: RouteItem) -> dict:
+def _to_observation(*, registration: str, vehicle_id: Optional[str], route_item: RouteItem,
+                    subject_type: str = DEFAULT_SUBJECT_TYPE) -> dict:
     # `source` and the `additional` keys match what the Gundi v1 connector sent, so
     # migrated integrations keep feeding the same sources and subjects.
     return {
         "source": registration,
         "source_name": route_item.o_registration,
         "type": "tracking-device",
+        "subject_type": subject_type,
         "recorded_at": route_item.o_event_ts.isoformat(),
         "location": {"lat": route_item.o_latitude, "lon": route_item.o_longitude},
         "additional": {
