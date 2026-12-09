@@ -28,7 +28,7 @@ from app.services.url_policy import validate_outbound_url
 from app.services.utils import find_config_for_action
 from . import client
 from .client import CartrackBadResponse, CartrackError, CartrackRequestRejected, RouteItem
-from .configurations import AuthenticateConfig, PullObservationsConfig
+from .configurations import DEFAULT_SUBJECT_TYPE, AuthenticateConfig, PullObservationsConfig
 from .core import action_title
 
 logger = logging.getLogger(__name__)
@@ -274,7 +274,7 @@ async def action_pull_observations(integration: Integration, action_config: Pull
 
 
 async def _pull_observations(integration_id: str, base_url: str, username: str, password: str, *,
-                             lookback_minutes: int, subject_type: Optional[str] = None) -> dict:
+                             lookback_minutes: int, subject_type: str = DEFAULT_SUBJECT_TYPE) -> dict:
     end_at = datetime.now(tz=timezone.utc) - SETTLE_MARGIN
     puller = _ObservationsPuller(integration_id=integration_id, base_url=base_url, username=username,
                                  password=password, end_at=end_at,
@@ -321,7 +321,7 @@ class _ObservationsPuller:
     """One run of pull_observations for one integration."""
 
     def __init__(self, *, integration_id: str, base_url: str, username: str, password: str,
-                 end_at: datetime, lookback_limit: datetime, subject_type: Optional[str] = None):
+                 end_at: datetime, lookback_limit: datetime, subject_type: str = DEFAULT_SUBJECT_TYPE):
         self.integration_id = integration_id
         self.subject_type = subject_type
         self.base_url = base_url
@@ -717,13 +717,14 @@ def _unique_positions(items: List[RouteItem]) -> List[RouteItem]:
 
 
 def _to_observation(*, registration: str, vehicle_id: Optional[str], route_item: RouteItem,
-                    subject_type: Optional[str] = None) -> dict:
+                    subject_type: str = DEFAULT_SUBJECT_TYPE) -> dict:
     # `source` and the `additional` keys match what the Gundi v1 connector sent, so
     # migrated integrations keep feeding the same sources and subjects.
-    observation = {
+    return {
         "source": registration,
         "source_name": route_item.o_registration,
         "type": "tracking-device",
+        "subject_type": subject_type,
         "recorded_at": route_item.o_event_ts.isoformat(),
         "location": {"lat": route_item.o_latitude, "lon": route_item.o_longitude},
         "additional": {
@@ -734,7 +735,3 @@ def _to_observation(*, registration: str, vehicle_id: Optional[str], route_item:
             "o_device_id": vehicle_id,
         },
     }
-    if subject_type:
-        # Sent only when set: ER keeps its default type for new subjects otherwise.
-        observation["subject_type"] = subject_type
-    return observation

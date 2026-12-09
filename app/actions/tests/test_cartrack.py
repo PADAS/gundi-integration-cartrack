@@ -590,8 +590,9 @@ def test_connection_url_is_optional_and_must_be_a_url():
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])
-def test_subject_type_is_optional_and_blank_means_unset(value):
-    assert PullObservationsConfig(subject_type=value).subject_type is None
+def test_subject_type_defaults_to_truck(value):
+    assert PullObservationsConfig(subject_type=value).subject_type == "truck"
+    assert PullObservationsConfig().subject_type == "truck"
     assert "subject_type" not in PullObservationsConfig.schema().get("required", [])
 
 
@@ -615,7 +616,7 @@ async def test_subject_type_is_sent_with_each_position_when_set(state, sent, act
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_no_subject_type_is_sent_when_unset(state, sent, activity):
+async def test_truck_is_sent_when_no_subject_type_is_set(state, sent, activity):
     respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
         {"out_vehicle_id": "77", "out_registration": "ABC123"}]))
     respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[
@@ -624,8 +625,7 @@ async def test_no_subject_type_is_sent_when_unset(state, sent, activity):
 
     await pull(make_integration())
 
-    [observation] = sent_observations(sent)
-    assert "subject_type" not in observation
+    assert [o["subject_type"] for o in sent_observations(sent)] == ["truck"]
 
 
 def test_password_is_a_secret():

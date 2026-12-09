@@ -5,6 +5,9 @@ from pydantic import AnyHttpUrl, Field, SecretStr, validator
 from app.services.utils import GlobalUISchemaOptions
 from .core import AuthActionConfiguration, ExecutableActionMixin, PullActionConfiguration
 
+# Without a subject type, EarthRanger makes new subjects rangers; CarTrack tracks vehicles.
+DEFAULT_SUBJECT_TYPE = "truck"
+
 
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
     username: str = Field(
@@ -68,12 +71,12 @@ class PullObservationsConfig(PullActionConfiguration):
             "received for a vehicle, but never looks back further than this."
         ),
     )
-    subject_type: Optional[str] = Field(
-        None,
+    subject_type: str = Field(
+        DEFAULT_SUBJECT_TYPE,
         title="Subject type",
         description=(
-            "The EarthRanger subject type for vehicles seen for the first time (e.g. car, truck). "
-            "Leave empty to use EarthRanger's default. Existing subjects keep their type."
+            "The EarthRanger subject type given to vehicles seen for the first time, for example car "
+            "or truck. Defaults to truck. Vehicles already in EarthRanger keep their type."
         ),
     )
 
@@ -82,7 +85,7 @@ class PullObservationsConfig(PullActionConfiguration):
     )
 
     @validator("subject_type", pre=True)
-    def _blank_subject_type_is_none(cls, value):
+    def _blank_subject_type_is_the_default(cls, value):
         if isinstance(value, str):
             value = value.strip()
-        return value or None
+        return value or DEFAULT_SUBJECT_TYPE
