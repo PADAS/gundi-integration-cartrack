@@ -602,6 +602,7 @@ def test_password_is_a_secret():
 async def test_auth_accepts_credentials_the_legacy_api_takes():
     respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
         {"out_vehicle_id": "77", "out_registration": "ABC123"}]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[]))
 
     result = await handlers.action_auth(integration=make_integration(), action_config=AuthenticateConfig(
         username="TEST00001", password="not-a-real-key"))
@@ -727,6 +728,7 @@ async def test_connection_url_is_not_checked_when_the_runner_would_not_check_a_b
 async def test_auth_uses_the_connection_url_it_is_given():
     respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
         {"out_vehicle_id": "77", "out_registration": "ABC123"}]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[]))
 
     result = await handlers.action_auth(integration=make_integration(base_url=None), action_config=AuthenticateConfig(
         username="TEST00001", password="not-a-real-key", connection_url=API_ROOT))
@@ -884,6 +886,7 @@ async def test_a_vehicle_list_with_nothing_readable_is_a_bad_response(state, sen
 async def test_auth_accepts_credentials_when_one_vehicle_record_is_unreadable():
     respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
         legacy_vehicle("ABC123"), {"out_registration": None}]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[]))
 
     result = await handlers.action_auth(integration=make_integration(), action_config=AuthenticateConfig(
         username="TEST00001", password="not-a-real-key"))
@@ -1329,8 +1332,8 @@ async def test_unreadable_route_points_are_reported_but_points_without_a_positio
 
     assert result["observations_extracted"] == 1
     assert [t for t in activity_warnings(activity) if "could not be read" in t] == [
-        "1 track points from CarTrack could not be read and were skipped; "
-        "CarTrack may have changed its response format"]
+        "1 track points from CarTrack could not be read or had coordinates out of range, and were skipped. "
+        "If every point is affected, CarTrack may have changed its response format"]
 
 
 @pytest.mark.asyncio
@@ -1587,3 +1590,307 @@ async def test_an_empty_fleet_status_response_is_a_bad_response(state, sent, act
 async def test_a_base_url_with_a_query_or_fragment_is_a_configuration_error(state, sent, activity, base_url):
     with pytest.raises(IntegrationConfigurationError, match="API root"):
         await pull(make_integration(base_url=base_url))
+
+
+# Second PR review (chrisdoehring)
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fleet_vehicle_without_a_fix_does_not_hold_every_run_at_the_lookback(state, sent, activity):
+    integration = make_integration()
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    fixes = iter([minutes_ago(3), minutes_ago(2)])  # MOVING moves between the runs
+    moving = {}
+
+    def status(request):
+        moving["fix"] = next(fixes)
+        return httpx.Response(200, json={"data": [
+            {"registration": "NEW", "vehicle_id": 1, "event_ts": None},  # newly installed: never reported
+            status_item("MOVING", 2, moving["fix"])]})
+
+    respx.get(STATUS_URL).mock(side_effect=status)
+    events = respx.get(EVENTS_URL).mock(side_effect=lambda request: events_page([event("MOVING", 2, moving["fix"])]))
+
+    await pull(integration, lookback_minutes=1440)
+    first_run = events.call_count
+    await pull(integration, lookback_minutes=1440)
+
+    assert first_run == 96                      # the first run reads NEW's whole lookback once
+    assert events.call_count - first_run == 1   # later runs start where the last one stopped
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_checked_through_is_saved_per_window(state, sent, activity):
+    integration = make_integration()
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [
+        {"registration": "NEW", "vehicle_id": 1, "event_ts": None}, status_item("MOVING", 2, minutes_ago(2))]}))
+    calls = []
+
+    def fail_on_the_third_window(request):
+        calls.append(request)
+        if len(calls) == 3:
+            return httpx.Response(400, text="stop")  # not retried: the run ends here
+        return events_page([])
+
+    respx.get(EVENTS_URL).mock(side_effect=fail_on_the_third_window)
+
+    with pytest.raises(IntegrationBadResponseError):
+        await pull(integration)
+
+    saved = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "NEW")]["checked_through"]
+    second_window_end = datetime.strptime(calls[1].url.params["end_timestamp"], FLEET_API_FMT)
+    saved_local = datetime.fromisoformat(saved).astimezone(SAST).replace(tzinfo=None)
+    assert abs((saved_local - second_window_end).total_seconds()) < 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("event_ts, reason", [
+    (None, "are missing"),
+    ("not a time", "could not be read"),
+])
+async def test_fleet_api_warns_when_no_status_has_a_usable_fix_time(state, sent, activity, event_ts, reason):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [
+        {"registration": "ABC123", "vehicle_id": 77, "event_ts": event_ts}]}))
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+
+    result = await pull(make_integration())
+
+    assert result["observations_extracted"] == 0 and not events.called
+    assert any(reason in title for title in activity_warnings(activity))
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_routes_refused_for_every_vehicle_fall_back_to_the_fleet_api(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[legacy_vehicle("ABC123")]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    respx.get(EVENTS_URL).mock(return_value=events_page([event("ABC123", 77, minutes_ago(3))]))
+
+    result = await pull(make_integration())
+
+    assert result["api"] == "fleet" and result["observations_extracted"] == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_routes_refused_for_some_vehicles_stay_per_vehicle_failures(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
+        legacy_vehicle("GOOD1", "1"), legacy_vehicle("BAD2", "2")]))
+    respx.get(LEGACY_ROUTE_URL).mock(side_effect=lambda request: ROLE_REJECTION
+                                     if request.url.params["reg"] == "BAD2" else httpx.Response(200, json=[]))
+    status_route = respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": []}))
+
+    result = await pull(make_integration())
+
+    assert result["api"] == "legacy" and result["vehicles_failed"] == 1
+    assert not status_route.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_auth_uses_the_fleet_api_when_the_route_endpoint_refuses_the_credentials():
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[legacy_vehicle("ABC123")]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3)), status_item("DEF456", 78, minutes_ago(3))]}))
+
+    result = await handlers.action_auth(integration=make_integration(), action_config=AuthenticateConfig(
+        username="TEST00001", password="not-a-real-key"))
+
+    assert result == {"valid_credentials": True, "api": "fleet", "vehicle_count": 2}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_auth_accepts_legacy_credentials_when_the_route_check_fails_otherwise():
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[legacy_vehicle("ABC123")]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json={"error": "odd"}))
+
+    result = await handlers.action_auth(integration=make_integration(), action_config=AuthenticateConfig(
+        username="TEST00001", password="not-a-real-key"))
+
+    assert result == {"valid_credentials": True, "api": "legacy", "vehicle_count": 1}
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("lat, lon", [(91.2, 31.0), (-24.2, 999), (999, 999)])
+async def test_a_point_out_of_range_is_skipped_and_reported(state, sent, activity, lat, lon):
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[legacy_vehicle("ABC123")]))
+    good = minutes_ago(3)
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[
+        {"o_registration": "ABC123", "o_event_ts": cartrack_ts(minutes_ago(4)), "o_latitude": lat, "o_longitude": lon},
+        route_point("ABC123", good)]))
+
+    result = await pull(make_integration())
+
+    assert sent_times(sent) == [good] and result["vehicles_failed"] == 0
+    assert any("could not be read" in title for title in activity_warnings(activity))
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fleet_event_out_of_range_is_skipped(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    good = minutes_ago(3)
+    respx.get(EVENTS_URL).mock(return_value=events_page([
+        event("ABC123", 77, minutes_ago(4), lat=-91.0), event("ABC123", 77, good)]))
+
+    await pull(make_integration())
+
+    assert sent_times(sent) == [good]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_odd_fleet_records_are_skipped_not_fatal(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [
+        {"registration": {"value": "ODD"}, "vehicle_id": 1, "event_ts": None},
+        status_item("ABC123", 77, minutes_ago(3))]}))
+    good = minutes_ago(3)
+    respx.get(EVENTS_URL).mock(return_value=events_page([
+        event("ABC123", 77, minutes_ago(4), ignition=[True]), event("ABC123", 77, good, ignition={"on": 1})]))
+
+    result = await pull(make_integration())
+
+    assert result["vehicles"] == 1 and result["observations_extracted"] == 2
+    assert [o["additional"]["o_ignition"] for o in sent_observations(sent)] == [None, None]
+    assert any("1 records in the CarTrack vehicle status" in title for title in activity_warnings(activity))
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("body", [{"data": None, "meta": {"last_page": 1}}, {"data": []}])
+async def test_an_events_window_with_null_or_empty_data_has_no_events(state, sent, activity, body):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    respx.get(EVENTS_URL).mock(return_value=httpx.Response(200, json=body))
+
+    result = await pull(make_integration())
+
+    assert result["observations_extracted"] == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fleet_vehicle_whose_newest_fix_is_not_a_position_does_not_hold_runs_back(state, sent, activity):
+    integration = make_integration()
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    # Its status shows a new fix on each run, but each is an ignition change with no position, so no
+    # event ever moves its cursor.
+    fixes = iter([minutes_ago(3), minutes_ago(2)])
+    respx.get(STATUS_URL).mock(side_effect=lambda request: httpx.Response(200, json={"data": [
+        status_item("IGNITION", 1, next(fixes))]}))
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+
+    await pull(integration, lookback_minutes=1440)
+    first_run = events.call_count
+    await pull(integration, lookback_minutes=1440)
+
+    assert first_run == 96  # its span is read once
+    # Its fix changes on every run (a new ignition event), so it is read again, but only from an hour
+    # before where its last read stopped: five 15-minute windows, not the whole 1440-minute lookback.
+    assert events.call_count - first_run == 5
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fleet_vehicle_whose_fix_is_unchanged_and_not_a_position_is_not_read_again(state, sent, activity):
+    integration = make_integration()
+    fix = minutes_ago(2)
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [status_item("IGNITION", 1, fix)]}))
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([event("IGNITION", 1, fix, lat=None, lon=None)]))
+
+    await pull(integration)
+    first_run = events.call_count
+    await pull(integration)
+
+    assert first_run > 0 and events.call_count == first_run
+
+
+# Review of the second PR round
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("body", [{"meta": {"last_page": 1}}, {"message": "Service temporarily unavailable"}])
+async def test_an_events_window_without_a_data_key_is_a_bad_response(state, sent, activity, body):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    respx.get(EVENTS_URL).mock(return_value=httpx.Response(200, json=body))
+
+    with pytest.raises(IntegrationBadResponseError, match="no data"):
+        await pull(make_integration())
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fix_newer_than_the_windows_read_is_not_marked_read(state, sent, activity):
+    integration = make_integration()
+    fix = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=20)  # inside SETTLE_MARGIN
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [status_item("ABC123", 77, fix)]}))
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+
+    await pull(integration)
+
+    progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")]
+    assert progress["fix"] is None   # not reached by any window yet
+    first_run = events.call_count
+    await pull(integration)
+    assert events.call_count > first_run  # so the next run reads it
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fix_reached_by_a_window_is_marked_read(state, sent, activity):
+    integration = make_integration()
+    fix = minutes_ago(5)
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [status_item("ABC123", 77, fix)]}))
+    respx.get(EVENTS_URL).mock(return_value=events_page([]))
+
+    await pull(integration)
+
+    progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")]
+    assert datetime.fromisoformat(progress["fix"]) == fix
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("ignition, code", [(True, "2"), (False, "1"), (1, "2"), (0, "1"), (2, None), ("on", None)])
+async def test_fleet_ignition_codes(state, sent, activity, ignition, code):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    respx.get(EVENTS_URL).mock(return_value=events_page([event("ABC123", 77, minutes_ago(3), ignition=ignition)]))
+
+    await pull(make_integration())
+
+    assert [o["additional"]["o_ignition"] for o in sent_observations(sent)] == [code]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_falling_back_to_the_fleet_api_warns_about_unreadable_points_once(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[legacy_vehicle("ABC123")]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    garbled = {**event("ABC123", 77, minutes_ago(4)), "event_ts": "not a time"}
+    respx.get(EVENTS_URL).mock(return_value=events_page([garbled, event("ABC123", 77, minutes_ago(3))]))
+
+    await pull(make_integration())
+
+    assert len([t for t in activity_warnings(activity) if "could not be read" in t]) == 1

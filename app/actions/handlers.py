@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 state_manager = IntegrationStateManager()
 
 PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
+# Per-vehicle state, apart from the cursor: how far the Fleet API's events have been read for a vehicle,
+# and which status fix it had then.
+CHECKED_THROUGH_ACTION_ID = "pull_observations_checked_through"
 
 # CarTrack failures worth retrying within a run: it did not answer, or the connection broke
 # (timeouts, refused or reset connections, protocol errors). Every CarTrack call is a GET.
@@ -54,6 +57,10 @@ RUN_LOCK_TTL_MARGIN_SECONDS = 60
 # Each run stops this far short of now, so events CarTrack is still taking in (which would shift
 # event pages between requests) are read on the next run rather than half-read on this one.
 SETTLE_MARGIN = timedelta(minutes=1)
+# A vehicle read again on the Fleet API is read from its cursor, but no further back than this before
+# where its last read stopped: room for positions CarTrack takes in late, without re-reading the whole
+# lookback each time a vehicle reports a fix that is not a position.
+FLEET_REREAD_ALLOWANCE = timedelta(minutes=60)
 # Held while a pull runs, so a run that outlasts the 5-minute schedule is not overlapped by the next.
 RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 
@@ -274,8 +281,9 @@ class _ObservationsPuller:
 
     async def warn_about_unreadable_points(self):
         if self.unreadable_points:
-            await self.warn(f"{self.unreadable_points} track points from CarTrack could not be read and were "
-                            "skipped; CarTrack may have changed its response format")
+            await self.warn(f"{self.unreadable_points} track points from CarTrack could not be read or had "
+                            "coordinates out of range, and were skipped. If every point is affected, CarTrack "
+                            "may have changed its response format")
 
     # Per-vehicle cursor: the time of the latest position sent to Gundi.
 
@@ -291,6 +299,22 @@ class _ObservationsPuller:
         await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID,
                                       {"latest_recorded_at": latest_recorded_at.isoformat()},
                                       source_id=registration)
+
+    # How far the Fleet API's events have been read for a vehicle. Its cursor alone cannot say: a
+    # vehicle whose status shows no usable fix, or a fix that is not a position (e.g. an ignition
+    # change), counts as outstanding while no event moves its cursor, and would otherwise hold every
+    # run's start back at its cursor or the lookback limit.
+
+    async def load_read_progress(self, registration: str) -> Tuple[Optional[datetime], Optional[datetime]]:
+        """Where the last read of a vehicle's events stopped, and the status fix it had then."""
+        state = await state_manager.get_state(self.integration_id, CHECKED_THROUGH_ACTION_ID,
+                                              source_id=registration)
+        return _read_time(state, "checked_through"), _read_time(state, "fix")
+
+    async def save_read_progress(self, registration: str, checked_through: datetime, fix: Optional[datetime]):
+        await state_manager.set_state(self.integration_id, CHECKED_THROUGH_ACTION_ID,
+                                      {"checked_through": checked_through.isoformat(),
+                                       "fix": fix.isoformat() if fix else None}, source_id=registration)
 
     async def send(self, registration: str, vehicle_id: Optional[str], route_items: List[RouteItem]) -> int:
         """Send a vehicle's positions to Gundi, then move its cursor to the newest one."""
@@ -348,16 +372,24 @@ class _ObservationsPuller:
             elif isinstance(result, BaseException):
                 raise result
         sent = sum(r for r in results if isinstance(r, int))
-        await self.warn_about_unreadable_points()
 
         if failures:
             if len(failures) == len(vehicles):
+                if all(isinstance(e, CartrackRequestRejected) and e.credentials_rejected for e in failures.values()):
+                    # The role may list vehicles but not read their routes: try the Fleet API, as when
+                    # the vehicle list itself is refused. Its own count of unreadable points starts afresh.
+                    logger.info("Legacy CarTrack API refused the route requests, trying the Fleet API.")
+                    self.unreadable_points = 0
+                    return await self.pull_from_fleet_api()
                 # Nothing worked: report it as the run's error.
                 raise next(iter(failures.values()))
+            await self.warn_about_unreadable_points()
             await self.warn(
                 f"Could not fetch positions for {len(failures)} of {len(vehicles)} vehicles",
                 {"failures": {reg: str(e) or type(e).__name__ for reg, e in list(failures.items())[:20]}},
             )
+        else:
+            await self.warn_about_unreadable_points()
         return {"api": "legacy", "vehicles": len(vehicles), "observations_extracted": sent,
                 "vehicles_failed": len(failures)}
 
@@ -406,24 +438,55 @@ class _ObservationsPuller:
     async def pull_from_fleet_api(self) -> dict:
         statuses = await _call_with_retries(client.get_fleet_vehicle_status, self.base_url, self.username,
                                             self.password)
+        if statuses.unreadable:
+            await self.warn(f"{statuses.unreadable} records in the CarTrack vehicle status have no usable "
+                            "registration and were skipped")
         vehicles = {s.registration: s for s in await self.unique_by_registration(statuses, lambda s: s.registration)}
         # CarTrack only tells us the account's time zone through the offset on its timestamps.
         fixes = {reg: s.event_ts for reg, s in vehicles.items() if s.event_ts and s.event_ts.tzinfo}
-        if vehicles and not fixes and any(s.event_ts for s in vehicles.values()):
-            # Without an offset the window cannot be put in the account's time zone, so nothing can be
-            # requested. Say so, rather than report a quiet run with no positions every time.
-            await self.warn("CarTrack's vehicle status times carry no time zone offset, so no positions "
-                            "could be requested from the Fleet API")
+        if vehicles and not fixes:
+            # Without a fix carrying an offset the window cannot be put in the account's time zone, so
+            # nothing can be requested. Say why, rather than report a quiet run with no positions every time.
+            if any(s.event_ts for s in vehicles.values()):
+                reason = "carry no time zone offset"
+            elif statuses.unreadable_times:
+                reason = "could not be read; CarTrack may have changed its response format"
+            else:
+                reason = "are missing"
+            await self.warn(f"The times of the latest positions in CarTrack's vehicle status {reason}, so no "
+                            "positions could be requested from the Fleet API")
         cursors: Dict[str, Optional[datetime]] = {reg: await self.load_cursor(reg) for reg in vehicles}
+        progress = {reg: await self.load_read_progress(reg) for reg in vehicles}
+
+        def cursor_floor(registration):
+            return max(cursors[registration] or self.lookback_limit, self.lookback_limit)
 
         def floor(registration):
-            return max(cursors[registration] or self.lookback_limit, self.lookback_limit)
+            read_to, _ = progress[registration]
+            if read_to is None:
+                return cursor_floor(registration)
+            if registration in fixes:
+                # From the cursor, so a position CarTrack took in late is still found, but within the
+                # allowance before the last read rather than as far back as the lookback.
+                return max(cursor_floor(registration), read_to - FLEET_REREAD_ALLOWANCE)
+            # Without a fix nothing says the vehicle has anything new: carry on where the last read stopped.
+            return max(cursor_floor(registration), read_to)
+
+        def is_behind(registration):
+            if registration not in fixes:
+                return True
+            # A newer fix than the cursor, and not the one the vehicle had when it was last read: a fix
+            # that is not a position (e.g. an ignition change) never moves the cursor, so it would
+            # otherwise count as new on every run. A position taken in late changes the fix.
+            fix_at, (_, fix_read) = fixes[registration], progress[registration]
+            return fix_at > cursor_floor(registration) and (fix_read is None or fix_at > fix_read)
 
         # Cursors are per vehicle, so start from the vehicle that is furthest behind among those
         # with a fix we have not seen yet. A vehicle that is up to date must not hide another's data.
         # A vehicle whose status gives no usable fix cannot say whether it has anything new, so it
         # counts as outstanding: otherwise no run would ever start early enough to cover it.
-        outstanding = [floor(reg) for reg in vehicles if reg not in fixes or fixes[reg] > floor(reg)]
+        behind = [reg for reg in vehicles if is_behind(reg)]
+        outstanding = [floor(reg) for reg in behind]
         result = {"api": "fleet", "vehicles": len(vehicles), "observations_extracted": 0}
         if not outstanding or not fixes:
             # Without any fix carrying an offset the account's time zone is unknown (see the warning above).
@@ -440,6 +503,8 @@ class _ObservationsPuller:
         # Such a vehicle is pulled on a run that starts early enough: once its own status shows a fix
         # newer than its cursor, or another vehicle starts the run there.
         covered = {registration for registration in vehicles if floor(registration) >= window_start}
+        # The vehicles that start runs: once a window is read, it need not be read again for them.
+        covered_behind = [registration for registration in behind if registration in covered]
         while window_start < self.end_at:
             window_end = min(window_start + FLEET_API_WINDOW, self.end_at)
 
@@ -469,10 +534,25 @@ class _ObservationsPuller:
                 result["observations_extracted"] += await self.send(
                     registration, vehicles[registration].vehicle_id, items)
                 cursors[registration] = items[-1].o_event_ts
+            # Saved per window, so a run the runner cancels part-way still moves these vehicles on.
+            for registration in covered_behind:
+                # The fix counts as read only once a window has reached it (the run stops short of now,
+                # and may be cancelled part-way); until then keep the one read before.
+                fix = fixes.get(registration)
+                fix_read = fix if fix is not None and fix <= window_end else progress[registration][1]
+                await self.save_read_progress(registration, window_end, fix_read)
 
             window_start = window_end
         await self.warn_about_unreadable_points()
         return result
+
+
+def _read_time(state: dict, key: str) -> Optional[datetime]:
+    try:
+        value = datetime.fromisoformat(state[key])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 def _unique_positions(items: List[RouteItem]) -> List[RouteItem]:

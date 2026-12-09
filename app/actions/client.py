@@ -13,7 +13,7 @@ This module is independent of Gundi: functions take plain values, return
 plain models, and raise the exceptions below (or httpx transport errors when
 CarTrack cannot be reached). Retries are the caller's concern.
 """
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, List, Optional, Tuple
 
 import httpx
@@ -100,6 +100,19 @@ class RouteItem(pydantic.BaseModel):
     o_odometer: Optional[str]
     o_speed: Optional[str]
 
+    @pydantic.validator("o_latitude")
+    def latitude_in_range(cls, value: float) -> float:
+        # Gundi rejects the whole batch for one point out of range, which would hold the cursor back.
+        if not -90 <= value <= 90:
+            raise ValueError("latitude out of range")
+        return value
+
+    @pydantic.validator("o_longitude")
+    def longitude_in_range(cls, value: float) -> float:
+        if not -180 <= value <= 180:
+            raise ValueError("longitude out of range")
+        return value
+
     @pydantic.validator("o_event_ts")
     def assume_utc_when_naive(cls, value: datetime) -> datetime:
         # CarTrack sends an offset (e.g. "2026-12-01 17:27:37+02"). Should one ever be missing,
@@ -120,9 +133,11 @@ class Parsed(list):
     Records that are expected to be skipped (an event without a position) are not counted.
     """
 
-    def __init__(self, items=(), unreadable: int = 0):
+    def __init__(self, items=(), unreadable: int = 0, unreadable_times: int = 0):
         super().__init__(items)
         self.unreadable = unreadable
+        # Records kept, but with a time that could not be read (Fleet vehicle statuses).
+        self.unreadable_times = unreadable_times
 
 
 class FleetEventsPage(pydantic.BaseModel):
@@ -174,10 +189,12 @@ def _expect(body: Any, kind: type, what: str):
 def _fleet_data(body: Any, what: str, *, empty_means_none: bool) -> list:
     """The `data` list of a Fleet API response.
 
-    An error envelope, or an envelope without `data`, is unreadable even with HTTP 200: reading it as
-    an empty fleet would report success (and valid credentials) while nothing can be pulled. Only an
-    explicit `"data": []` means there is nothing, or an empty response where `empty_means_none`
-    (a window with no events).
+    An error envelope is unreadable even with HTTP 200. Where `empty_means_none` is not set (the
+    vehicle status), an envelope without `data` is unreadable too: reading it as an empty fleet would
+    report success, and valid credentials, while nothing can be pulled. Where it is set (a window of
+    events), an empty response or `"data": null` means no events, as the Gundi v1 connector read it;
+    an envelope without `data` at all is still unreadable, so a changed envelope is not taken for an
+    empty window and moved past.
     """
     if body is None:
         if empty_means_none:
@@ -191,6 +208,8 @@ def _fleet_data(body: Any, what: str, *, empty_means_none: bool) -> list:
         raise CartrackBadResponse(what=what, reason=f"CarTrack reported {str(message)[:300]}")
     data = body.get("data")
     if data is None:
+        if empty_means_none and "data" in body:
+            return []
         raise CartrackBadResponse(what=what, reason="no data")
     if not isinstance(data, list):
         raise CartrackBadResponse(what=what, reason="expected a JSON list of data")
@@ -262,26 +281,40 @@ async def get_simple_route(base_url: str, username: str, password: str, *, regis
 
 # Fleet API
 
-async def get_fleet_vehicle_status(base_url: str, username: str, password: str) -> List[FleetVehicleStatus]:
-    """Every vehicle with its latest fix time, from the Fleet API."""
+async def get_fleet_vehicle_status(base_url: str, username: str, password: str) -> Parsed:
+    """Every vehicle with its latest fix time, from the Fleet API.
+
+    `unreadable` counts records without a usable registration (skipped); `unreadable_times` counts
+    vehicles whose fix time was there but could not be read (kept, without a fix time).
+    """
     body = await _get(base_url, "vehicles/status", username=username, password=password,
                       what="vehicle status")
-    vehicles = []
-    for item in _fleet_data(body, "vehicle status", empty_means_none=False):
-        if not isinstance(item, dict):
-            continue
-        registration = item.get("registration")
-        if not registration:
+    data = _fleet_data(body, "vehicle status", empty_means_none=False)
+    vehicles, unreadable_times = [], 0
+    for item in data:
+        if not isinstance(item, dict) or not item.get("registration"):
             continue
         try:
             event_ts = pydantic.parse_obj_as(Optional[datetime], item.get("event_ts"))
         except pydantic.ValidationError:
             event_ts = None
+            unreadable_times += 1
         vehicle_id = item.get("vehicle_id")
-        vehicles.append(FleetVehicleStatus(registration=registration,
-                                           vehicle_id=None if vehicle_id is None else str(vehicle_id),
-                                           event_ts=event_ts))
-    return vehicles
+        try:
+            vehicles.append(FleetVehicleStatus(registration=item["registration"],
+                                               vehicle_id=None if vehicle_id is None else str(vehicle_id),
+                                               event_ts=event_ts))
+        except pydantic.ValidationError:
+            continue  # e.g. a registration that is not text: not a vehicle we can name
+    return Parsed(vehicles, unreadable=len(data) - len(vehicles), unreadable_times=unreadable_times)
+
+
+def _ignition_code(ignition: Any) -> Optional[str]:
+    # True/False, or 1/0 (read alike by the Gundi v1 connector); anything else, unhashable values
+    # included, has no code.
+    if isinstance(ignition, (bool, int)) and ignition in (0, 1):
+        return LEGACY_IGNITION_CODES[bool(ignition)]
+    return None
 
 
 def parse_fleet_event(item: dict) -> Optional[RouteItem]:
@@ -294,7 +327,7 @@ def parse_fleet_event(item: dict) -> Optional[RouteItem]:
                          o_event_location=item.get("position_description"),
                          o_latitude=item.get("latitude"),
                          o_longitude=item.get("longitude"),
-                         o_ignition=LEGACY_IGNITION_CODES.get(item.get("ignition")),
+                         o_ignition=_ignition_code(item.get("ignition")),
                          o_odometer=item.get("odometer"),
                          o_speed=item.get("speed"))
     except pydantic.ValidationError:
@@ -342,8 +375,21 @@ async def check_credentials(base_url: str, username: str, password: str) -> Tupl
     neither API accepts them.
     """
     try:
-        return "legacy", len(await get_vehicle_list(base_url, username, password))
+        vehicles = await get_vehicle_list(base_url, username, password)
     except CartrackRequestRejected as e:
         if not e.credentials_rejected:
             raise
-    return "fleet", len(await get_fleet_vehicle_status(base_url, username, password))
+        return "fleet", len(await get_fleet_vehicle_status(base_url, username, password))
+    if vehicles:
+        # The pull also needs the route endpoint, which a role may refuse while it allows the list.
+        now = datetime.now(timezone.utc)
+        try:
+            await get_simple_route(base_url, username, password, registration=vehicles[0].out_registration,
+                                   start_at=now - timedelta(minutes=1), end_at=now)
+        except CartrackRequestRejected as e:
+            if e.credentials_rejected:
+                return "fleet", len(await get_fleet_vehicle_status(base_url, username, password))
+            # Any other answer still shows the legacy API accepted the credentials.
+        except CartrackBadResponse:
+            pass
+    return "legacy", len(vehicles)
