@@ -68,7 +68,21 @@ class PullObservationsConfig(PullActionConfiguration):
             "received for a vehicle, but never looks back further than this."
         ),
     )
+    subject_type: Optional[str] = Field(
+        None,
+        title="Subject type",
+        description=(
+            "The EarthRanger subject type for vehicles seen for the first time (e.g. car, truck). "
+            "Leave empty to use EarthRanger's default. Existing subjects keep their type."
+        ),
+    )
 
     ui_global_options: GlobalUISchemaOptions = GlobalUISchemaOptions(
-        order=["run_on_schedule", "lookback_minutes"],
+        order=["run_on_schedule", "lookback_minutes", "subject_type"],
     )
+
+    @validator("subject_type", pre=True)
+    def _blank_subject_type_is_none(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+        return value or None

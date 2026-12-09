@@ -142,9 +142,10 @@ def sent_times(sent):
     return [datetime.fromisoformat(o["recorded_at"]) for o in sent_observations(sent)]
 
 
-async def pull(integration, lookback_minutes=45):
+async def pull(integration, lookback_minutes=45, **config):
     return await handlers.action_pull_observations(
-        integration=integration, action_config=PullObservationsConfig(lookback_minutes=lookback_minutes))
+        integration=integration,
+        action_config=PullObservationsConfig(lookback_minutes=lookback_minutes, **config))
 
 
 # Legacy API
@@ -586,6 +587,45 @@ def test_connection_url_is_optional_and_must_be_a_url():
     assert AuthenticateConfig.ui_schema()["ui:order"][0] == "connection_url"
     with pytest.raises(pydantic.ValidationError):
         AuthenticateConfig(username="TEST00001", password="not-a-real-key", connection_url="not a url")
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_subject_type_is_optional_and_blank_means_unset(value):
+    assert PullObservationsConfig(subject_type=value).subject_type is None
+    assert "subject_type" not in PullObservationsConfig.schema().get("required", [])
+
+
+def test_subject_type_is_trimmed():
+    assert PullObservationsConfig(subject_type=" car ").subject_type == "car"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_subject_type_is_sent_with_each_position_when_set(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
+        {"out_vehicle_id": "77", "out_registration": "ABC123"}]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[
+        {"o_registration": "ABC123", "o_event_ts": cartrack_ts(minutes_ago(3)), "o_latitude": -24.2,
+         "o_longitude": 31.0}]))
+
+    await pull(make_integration(), subject_type="security_vehicle")
+
+    assert [o["subject_type"] for o in sent_observations(sent)] == ["security_vehicle"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_no_subject_type_is_sent_when_unset(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
+        {"out_vehicle_id": "77", "out_registration": "ABC123"}]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[
+        {"o_registration": "ABC123", "o_event_ts": cartrack_ts(minutes_ago(3)), "o_latitude": -24.2,
+         "o_longitude": 31.0}]))
+
+    await pull(make_integration())
+
+    [observation] = sent_observations(sent)
+    assert "subject_type" not in observation
 
 
 def test_password_is_a_secret():
