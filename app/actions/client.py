@@ -13,11 +13,14 @@ This module is independent of Gundi: functions take plain values, return
 plain models, and raise the exceptions below (or httpx transport errors when
 CarTrack cannot be reached). Retries are the caller's concern.
 """
+import logging
 from datetime import datetime, timezone, tzinfo
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import httpx
 import pydantic
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = httpx.Timeout(20.0, connect=3.1)
 # Event pages can be slow to build on CarTrack's side.
@@ -65,7 +68,8 @@ class CartrackBadResponse(CartrackError):
 
 
 class VehicleDetails(pydantic.BaseModel):
-    out_vehicle_id: str
+    # Only the registration is required: it is the observations' source.
+    out_vehicle_id: Optional[str]
     out_registration: str
     out_event_ts: Optional[datetime]
     out_latitude: Optional[float]
@@ -76,6 +80,12 @@ class VehicleDetails(pydantic.BaseModel):
     out_event_odo: Optional[str]
     out_ignition: Optional[str]
     out_current_geofence: Optional[str]
+
+    @pydantic.validator("*", pre=True)
+    def blank_is_unset(cls, value):
+        # CarTrack sends "" for details a vehicle does not have yet (e.g. no fix): read it as unset,
+        # rather than fail the vehicle for a field the pull does not need.
+        return None if isinstance(value, str) and not value.strip() else value
 
 
 class RouteItem(pydantic.BaseModel):
@@ -102,7 +112,7 @@ class RouteItem(pydantic.BaseModel):
 
 class FleetVehicleStatus(pydantic.BaseModel):
     registration: str
-    vehicle_id: str
+    vehicle_id: Optional[str]
     # The time of the vehicle's latest fix, with CarTrack's offset (the account's time zone).
     event_ts: Optional[datetime]
 
@@ -136,26 +146,49 @@ async def _get(base_url: str, path: str, *, username: str, password: str, what: 
         raise CartrackBadResponse(what=what, reason="not JSON") from e
 
 
+def _expect(body: Any, kind: type, what: str):
+    """The body if it has the expected JSON type.
+
+    null, [] and {} read as empty (the Gundi v1 connector read any empty body as "nothing"), but other
+    values of the wrong type, false, 0 and "" included, are unreadable.
+    """
+    if body is None or (isinstance(body, (list, dict)) and not body):
+        return kind()
+    if not isinstance(body, kind):
+        raise CartrackBadResponse(what=what, reason=f"expected a JSON {'list' if kind is list else 'object'}")
+    return body
+
+
 # Legacy API
 
 async def get_vehicle_list(base_url: str, username: str, password: str) -> List[VehicleDetails]:
     """Details for every vehicle the credentials can see."""
-    body = await _get(base_url, "get_vehicle_list_all_details", username=username, password=password,
-                      what="vehicle list")
-    try:
-        return pydantic.parse_obj_as(List[VehicleDetails], body or [])
-    except pydantic.ValidationError as e:
-        raise CartrackBadResponse(what="vehicle list", reason=str(e)) from e
+    body = _expect(await _get(base_url, "get_vehicle_list_all_details", username=username, password=password,
+                              what="vehicle list"), list, "vehicle list")
+    # One vehicle at a time: one unreadable record must not stop the pull for every other vehicle.
+    vehicles = []
+    for item in body:
+        try:
+            vehicles.append(VehicleDetails.parse_obj(item))
+        except pydantic.ValidationError:
+            continue
+    if body and not vehicles:
+        raise CartrackBadResponse(what="vehicle list", reason="no vehicle record could be read")
+    if len(vehicles) < len(body):
+        logger.warning("Skipped %s of %s unreadable records in the CarTrack vehicle list.",
+                       len(body) - len(vehicles), len(body))
+    return vehicles
 
 
 async def get_simple_route(base_url: str, username: str, password: str, *, registration: str,
                            start_at: datetime, end_at: datetime) -> List[RouteItem]:
     """A vehicle's track points between two times. Unusable points are skipped."""
+    # ISO 8601 with the offset, as the Gundi v1 connector sent them.
     body = await _get(base_url, "get_simple_route", username=username, password=password,
                       what="vehicle route",
                       params={"start_ts": start_at.isoformat(), "end_ts": end_at.isoformat(), "reg": registration})
     items = []
-    for item in body or []:
+    for item in _expect(body, list, "vehicle route"):
         try:
             items.append(RouteItem.parse_obj(item))
         except pydantic.ValidationError:
@@ -170,7 +203,9 @@ async def get_fleet_vehicle_status(base_url: str, username: str, password: str) 
     body = await _get(base_url, "vehicles/status", username=username, password=password,
                       what="vehicle status")
     vehicles = []
-    for item in (body or {}).get("data") or []:
+    for item in _expect(_expect(body, dict, "vehicle status").get("data"), list, "vehicle status"):
+        if not isinstance(item, dict):
+            continue
         registration = item.get("registration")
         if not registration:
             continue
@@ -178,13 +213,17 @@ async def get_fleet_vehicle_status(base_url: str, username: str, password: str) 
             event_ts = pydantic.parse_obj_as(Optional[datetime], item.get("event_ts"))
         except pydantic.ValidationError:
             event_ts = None
-        vehicles.append(FleetVehicleStatus(registration=registration, vehicle_id=str(item.get("vehicle_id")),
+        vehicle_id = item.get("vehicle_id")
+        vehicles.append(FleetVehicleStatus(registration=registration,
+                                           vehicle_id=None if vehicle_id is None else str(vehicle_id),
                                            event_ts=event_ts))
     return vehicles
 
 
 def parse_fleet_event(item: dict) -> Optional[RouteItem]:
     """Express a Fleet API event as a route item, or None if it has no usable position."""
+    if not isinstance(item, dict):
+        return None
     try:
         return RouteItem(o_registration=item.get("registration"),
                          o_event_ts=item.get("event_ts"),
@@ -217,9 +256,14 @@ async def get_fleet_events_page(base_url: str, username: str, password: str, *, 
                               "end_timestamp": to_account_wall_clock(end_at, account_tz),
                               "limit": limit,
                               "page": page})
-    body = body or {}
-    items = [route_item for route_item in map(parse_fleet_event, body.get("data") or []) if route_item]
-    last_page = (body.get("meta") or {}).get("last_page") or 1
+    body = _expect(body, dict, "vehicle events")
+    items = [route_item for route_item in map(parse_fleet_event, _expect(body.get("data"), list, "vehicle events"))
+             if route_item]
+    meta = body.get("meta")
+    try:
+        last_page = int((meta.get("last_page") if isinstance(meta, dict) else None) or 1)
+    except (TypeError, ValueError):
+        raise CartrackBadResponse(what="vehicle events", reason="unreadable last_page") from None
     return FleetEventsPage(items=items, last_page=last_page)
 
 

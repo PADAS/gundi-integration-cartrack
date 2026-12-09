@@ -4,12 +4,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 import httpx
+import pydantic
 import stamina
 from gundi_core.events import LogLevel
 from gundi_core.schemas.v2 import Integration
 
+from app import settings
 from app.services.action_scheduler import crontab_schedule
-from app.services.activity_logger import activity_logger, log_action_activity
+from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -20,6 +22,7 @@ from app.services.errors import (
 )
 from app.services.gundi import send_observations_to_gundi
 from app.services.state import IntegrationStateManager
+from app.services.url_policy import validate_outbound_url
 from app.services.utils import find_config_for_action, generate_batches
 from . import client
 from .client import CartrackBadResponse, CartrackError, CartrackRequestRejected, RouteItem
@@ -32,9 +35,23 @@ state_manager = IntegrationStateManager()
 
 PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 
-# CarTrack failures worth retrying within a run: it did not answer.
-TRANSPORT_ERRORS = (httpx.TimeoutException, httpx.ConnectError)
-RETRY_POLICY = dict(on=TRANSPORT_ERRORS, attempts=4, timeout=30, wait_initial=1.0, wait_max=10.0)
+# CarTrack failures worth retrying within a run: it did not answer, or the connection broke
+# (timeouts, refused or reset connections, protocol errors). Every CarTrack call is a GET.
+TRANSPORT_ERRORS = (httpx.TransportError,)
+# Not worth retrying: the URL itself is unusable (e.g. no https:// scheme), so every attempt fails alike.
+BAD_URL_ERRORS = (httpx.UnsupportedProtocol, httpx.InvalidURL)
+RETRY_ATTEMPTS = 4
+# Event pages are slow (see client.FLEET_EVENTS_TIMEOUT), so fewer attempts keep one page's
+# worst case (about 3.5 minutes) well inside the runner's limit for the whole run.
+FLEET_EVENTS_RETRY_ATTEMPTS = 3
+RETRY_WAIT = dict(wait_initial=1.0, wait_max=10.0)
+# Allowance for the waits between attempts, on top of the attempts themselves.
+RETRY_WAIT_ALLOWANCE_SECONDS = 30
+# The lock outlives the runner's limit for a run, after which the runner cancels it. So a run's lock
+# never expires while the run is alive, and the run never releases a lock a later run has taken.
+RUN_LOCK_TTL_MARGIN_SECONDS = 60
+# Held while a pull runs, so a run that outlasts the 5-minute schedule is not overlapped by the next.
+RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 
 # Window per get_simple_route request.
 LEGACY_API_WINDOW = timedelta(minutes=60)
@@ -46,13 +63,53 @@ VEHICLE_CONCURRENCY = 10
 OBSERVATIONS_BATCH_SIZE = 200
 
 
-async def _call_with_retries(func, *args, **kwargs):
-    async for attempt in stamina.retry_context(**RETRY_POLICY):
-        with attempt:
-            return await func(*args, **kwargs)
+class CartrackUnreachable(CartrackError):
+    """CarTrack could not be reached, after retries.
+
+    Raised in place of the transport error so that only failures of CarTrack calls are reported
+    as CarTrack's: the Gundi client raises the same httpx errors when Gundi is unreachable.
+    """
+
+    def __init__(self, error: Exception):
+        self.error = error
+        super().__init__(f"Could not reach CarTrack: {type(error).__name__}")
 
 
-def _as_integration_error(error: Exception) -> IntegrationError:
+class CartrackBadUrl(CartrackError):
+    """The CarTrack API URL cannot be requested at all (e.g. it lacks https://)."""
+
+    def __init__(self, error: Exception):
+        self.error = error
+        super().__init__("The CarTrack API URL is not usable: it must be a full URL starting with https:// "
+                         "(e.g. https://fleetapi-za.cartrack.com/rest).")
+
+
+def _is_retryable(error: Exception) -> bool:
+    return isinstance(error, TRANSPORT_ERRORS) and not isinstance(error, BAD_URL_ERRORS)
+
+
+async def _call_with_retries(func, *args, attempts: int = RETRY_ATTEMPTS,
+                             request_timeout: httpx.Timeout = client.DEFAULT_TIMEOUT, **kwargs):
+    """Call a CarTrack client function, retrying when CarTrack cannot be reached.
+
+    stamina's timeout is a budget for all attempts together, so it is sized from the request's own
+    timeout: a smaller budget would be spent by the first slow attempt and leave none for a retry.
+    The size is approximate: it leaves out httpx's write and pool timeouts, which hardly apply here
+    (every call is a GET on a fresh client).
+    """
+    budget = attempts * (request_timeout.read + request_timeout.connect) + RETRY_WAIT_ALLOWANCE_SECONDS
+    try:
+        async for attempt in stamina.retry_context(on=_is_retryable, attempts=attempts, timeout=budget,
+                                                   **RETRY_WAIT):
+            with attempt:
+                return await func(*args, **kwargs)
+    except BAD_URL_ERRORS as e:
+        raise CartrackBadUrl(e) from e
+    except TRANSPORT_ERRORS as e:
+        raise CartrackUnreachable(e) from e
+
+
+def _as_integration_error(error: CartrackError) -> IntegrationError:
     if isinstance(error, CartrackRequestRejected):
         if error.credentials_rejected:
             return IntegrationAuthError(str(error), status_code=error.status_code)
@@ -61,8 +118,10 @@ def _as_integration_error(error: Exception) -> IntegrationError:
         return IntegrationBadResponseError(str(error), status_code=error.status_code)
     if isinstance(error, CartrackBadResponse):
         return IntegrationBadResponseError(str(error))
-    if isinstance(error, TRANSPORT_ERRORS):
-        return IntegrationConnectionError(f"Could not reach CarTrack: {type(error).__name__}")
+    if isinstance(error, CartrackUnreachable):
+        return IntegrationConnectionError(str(error))
+    if isinstance(error, CartrackBadUrl):
+        return IntegrationConfigurationError(str(error))
     return IntegrationError(str(error))
 
 
@@ -73,12 +132,36 @@ def _get_credentials(integration: Integration, auth_config: Optional[Authenticat
         if not stored:
             raise IntegrationConfigurationError(
                 "The integration has no CarTrack credentials: set the login and password in its Authentication settings.")
-        auth_config = AuthenticateConfig.parse_obj(stored.data)
-    base_url = (integration.base_url or "").strip()
+        try:
+            auth_config = AuthenticateConfig.parse_obj(stored.data)
+        except pydantic.ValidationError as e:
+            # Name the fields only: the error text can echo the values, password included.
+            fields = sorted({".".join(str(part) for part in error["loc"]) for error in e.errors()})
+            raise IntegrationConfigurationError(
+                f"The integration's Authentication settings are invalid ({', '.join(fields)}): "
+                "correct them in its Authentication settings.") from None
+    # The Connection URL in the Authentication settings wins; the integration's base URL is the fallback.
+    base_url = (auth_config.connection_url or integration.base_url or "").strip()
     if not base_url:
         raise IntegrationConfigurationError(
-            "The integration has no CarTrack API URL: set its base URL (e.g. https://fleetapi-za.cartrack.com/rest).")
+            "The integration has no CarTrack API URL: set the Connection URL in its Authentication settings, "
+            "or the integration's base URL (e.g. https://fleetapi-za.cartrack.com/rest).")
     return base_url, auth_config.username, auth_config.password.get_secret_value()
+
+
+async def _check_draft_connection_url(auth_config: AuthenticateConfig):
+    """Apply the runner's outbound URL policy for drafts to the Connection URL.
+
+    On a draft (ephemeral) run the runner checks only the draft's base_url, but the Connection URL
+    in the submitted Authentication settings takes precedence over it and is just as
+    request-controlled. Saved integrations are left alone, as the runner leaves their base_url.
+    Raises ValueError, with text that names only the host and resolved address, when refused.
+    """
+    if not (auth_config.connection_url and ephemeral_run.get()
+            and settings.EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES):
+        return
+    await validate_outbound_url(str(auth_config.connection_url),
+                                allowlist=settings.EPHEMERAL_BASE_URL_ALLOWLIST, what="Connection URL")
 
 
 @action_title("Authentication")
@@ -88,12 +171,18 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
     except IntegrationConfigurationError as e:
         return {"valid_credentials": False, "error": e.message}
     try:
+        await _check_draft_connection_url(action_config)
+    except ValueError as e:
+        return {"valid_credentials": False, "error": str(e)}
+    try:
         api, vehicle_count = await _call_with_retries(client.check_credentials, base_url, username, password)
     except CartrackRequestRejected as e:
         if e.credentials_rejected:
             return {"valid_credentials": False, "error": str(e)}
         raise _as_integration_error(e) from e
-    except (CartrackError, *TRANSPORT_ERRORS) as e:
+    except CartrackBadUrl as e:
+        return {"valid_credentials": False, "error": str(e)}
+    except CartrackError as e:
         raise _as_integration_error(e) from e
     return {"valid_credentials": True, "api": api, "vehicle_count": vehicle_count}
 
@@ -102,10 +191,37 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
 @activity_logger()
 async def action_pull_observations(integration: Integration, action_config: PullObservationsConfig):
     base_url, username, password = _get_credentials(integration)
+    integration_id = str(integration.id)
+    # A run may take up to MAX_ACTION_EXECUTION_TIME, longer than the schedule's 5 minutes. Two runs
+    # at once would read the same cursors and send the same positions twice, so the later one stands
+    # down. The TTL frees the lock should a run die without releasing it.
+    if not await state_manager.set_if_absent(integration_id, PULL_OBSERVATIONS_ACTION_ID,
+                                             ttl_seconds=settings.MAX_ACTION_EXECUTION_TIME
+                                             + RUN_LOCK_TTL_MARGIN_SECONDS,
+                                             source_id=RUN_LOCK_SOURCE_ID):
+        logger.info("A previous pull for integration %s is still running; skipping this run.", integration_id)
+        return {"skipped": "A previous pull for this integration is still running."}
+    try:
+        return await _pull_observations(integration_id, base_url, username, password,
+                                        lookback_minutes=action_config.lookback_minutes)
+    finally:
+        try:
+            await state_manager.delete_state(integration_id, PULL_OBSERVATIONS_ACTION_ID,
+                                             source_id=RUN_LOCK_SOURCE_ID)
+        except Exception:
+            # Keep the run's own result or error. The lock's TTL frees it anyway.
+            logger.exception("Could not release the pull lock for integration %s; it expires on its own.",
+                             integration_id)
+
+
+async def _pull_observations(integration_id: str, base_url: str, username: str, password: str, *,
+                             lookback_minutes: int) -> dict:
     end_at = datetime.now(tz=timezone.utc)
-    puller = _ObservationsPuller(integration_id=str(integration.id), base_url=base_url, username=username,
+    puller = _ObservationsPuller(integration_id=integration_id, base_url=base_url, username=username,
                                  password=password, end_at=end_at,
-                                 lookback_limit=end_at - timedelta(minutes=action_config.lookback_minutes))
+                                 lookback_limit=end_at - timedelta(minutes=lookback_minutes))
+    # Only CarTrack's failures are mapped here. Errors from sending to Gundi pass through unchanged,
+    # so they are not reported as CarTrack being unreachable.
     try:
         try:
             vehicles = await _call_with_retries(client.get_vehicle_list, base_url, username, password)
@@ -118,7 +234,7 @@ async def action_pull_observations(integration: Integration, action_config: Pull
                         e.status_code)
             return await puller.pull_from_fleet_api()
         return await puller.pull_from_legacy_api(vehicles)
-    except (CartrackError, *TRANSPORT_ERRORS) as e:
+    except CartrackError as e:
         raise _as_integration_error(e) from e
 
 
@@ -149,7 +265,7 @@ class _ObservationsPuller:
                                       {"latest_recorded_at": latest_recorded_at.isoformat()},
                                       source_id=registration)
 
-    async def send(self, registration: str, vehicle_id: str, route_items: List[RouteItem]) -> int:
+    async def send(self, registration: str, vehicle_id: Optional[str], route_items: List[RouteItem]) -> int:
         """Send a vehicle's positions to Gundi, then move its cursor to the newest one."""
         if not route_items:
             return 0
@@ -160,9 +276,33 @@ class _ObservationsPuller:
         await self.save_cursor(registration, max(item.o_event_ts for item in route_items))
         return len(observations)
 
+    async def warn(self, title: str, data: dict = None):
+        await log_action_activity(integration_id=self.integration_id, action_id=PULL_OBSERVATIONS_ACTION_ID,
+                                  level=LogLevel.WARNING, title=title, data=data or {})
+
+    async def unique_by_registration(self, vehicles: list, registration_of) -> list:
+        """The vehicles with one per registration, keeping the first; warns about the rest.
+
+        Positions are sent with the registration as their source and cursors are kept per
+        registration (as the Gundi v1 connector did), so two vehicles sharing one cannot be told apart.
+        """
+        unique, duplicates = {}, set()
+        for vehicle in vehicles:
+            registration = registration_of(vehicle)
+            if registration in unique:
+                duplicates.add(registration)
+            else:
+                unique[registration] = vehicle
+        if duplicates:
+            await self.warn(f"{len(duplicates)} registrations are used by more than one CarTrack vehicle; "
+                            "only the first vehicle with each is pulled",
+                            {"registrations": sorted(duplicates)[:20]})
+        return list(unique.values())
+
     # Legacy API: one get_simple_route call per vehicle and window.
 
     async def pull_from_legacy_api(self, vehicles: List[client.VehicleDetails]) -> dict:
+        vehicles = await self.unique_by_registration(vehicles, lambda v: v.out_registration)
         semaphore = asyncio.Semaphore(VEHICLE_CONCURRENCY)
 
         async def pull_vehicle(vehicle):
@@ -173,7 +313,7 @@ class _ObservationsPuller:
 
         failures = {}
         for vehicle, result in zip(vehicles, results):
-            if isinstance(result, (CartrackError, *TRANSPORT_ERRORS)):
+            if isinstance(result, CartrackError):
                 failures[vehicle.out_registration] = result
             elif isinstance(result, BaseException):
                 raise result
@@ -183,12 +323,9 @@ class _ObservationsPuller:
             if len(failures) == len(vehicles):
                 # Nothing worked: report it as the run's error.
                 raise next(iter(failures.values()))
-            await log_action_activity(
-                integration_id=self.integration_id,
-                action_id=PULL_OBSERVATIONS_ACTION_ID,
-                level=LogLevel.WARNING,
-                title=f"Could not fetch positions for {len(failures)} of {len(vehicles)} vehicles",
-                data={"failures": {reg: str(e) or type(e).__name__ for reg, e in list(failures.items())[:20]}},
+            await self.warn(
+                f"Could not fetch positions for {len(failures)} of {len(vehicles)} vehicles",
+                {"failures": {reg: str(e) or type(e).__name__ for reg, e in list(failures.items())[:20]}},
             )
         return {"api": "legacy", "vehicles": len(vehicles), "observations_extracted": sent,
                 "vehicles_failed": len(failures)}
@@ -197,6 +334,13 @@ class _ObservationsPuller:
         registration = vehicle.out_registration
         cursor = await self.load_cursor(registration)
         window_start = max(cursor or self.lookback_limit, self.lookback_limit)
+        # The vehicle list gives each vehicle's latest fix. When it shows nothing newer than the
+        # cursor, only the latest window is checked, so a parked vehicle costs one route request per
+        # run rather than its whole lookback. One window rather than none, in case the list lags behind
+        # the route data. A fix without an offset cannot be compared, so the whole span is fetched.
+        latest_fix = vehicle.out_event_ts
+        if latest_fix is not None and latest_fix.tzinfo and latest_fix <= window_start:
+            window_start = max(window_start, self.end_at - LEGACY_API_WINDOW)
         sent = 0
         while window_start < self.end_at:
             window_end = min(window_start + LEGACY_API_WINDOW, self.end_at)
@@ -217,9 +361,14 @@ class _ObservationsPuller:
     async def pull_from_fleet_api(self) -> dict:
         statuses = await _call_with_retries(client.get_fleet_vehicle_status, self.base_url, self.username,
                                             self.password)
-        vehicles = {s.registration: s for s in statuses}
+        vehicles = {s.registration: s for s in await self.unique_by_registration(statuses, lambda s: s.registration)}
         # CarTrack only tells us the account's time zone through the offset on its timestamps.
-        fixes = {s.registration: s.event_ts for s in statuses if s.event_ts and s.event_ts.tzinfo}
+        fixes = {reg: s.event_ts for reg, s in vehicles.items() if s.event_ts and s.event_ts.tzinfo}
+        if vehicles and not fixes and any(s.event_ts for s in vehicles.values()):
+            # Without an offset the window cannot be put in the account's time zone, so nothing can be
+            # requested. Say so, rather than report a quiet run with no positions every time.
+            await self.warn("CarTrack's vehicle status times carry no time zone offset, so no positions "
+                            "could be requested from the Fleet API")
         cursors: Dict[str, Optional[datetime]] = {reg: await self.load_cursor(reg) for reg in vehicles}
 
         def floor(registration):
@@ -233,6 +382,8 @@ class _ObservationsPuller:
             return result
 
         # Use the newest fix: an old one may carry the other side of a daylight-saving change.
+        # Known limit, as in the Gundi v1 connector: one offset serves the whole run, so windows of a
+        # catch-up that crosses a daylight-saving change are an hour off on the far side of it.
         account_tz = timezone(max(fixes.values()).utcoffset())
         window_start = min(outstanding)
         while window_start < self.end_at:
@@ -245,6 +396,7 @@ class _ObservationsPuller:
             while True:
                 events = await _call_with_retries(
                     client.get_fleet_events_page, self.base_url, self.username, self.password,
+                    attempts=FLEET_EVENTS_RETRY_ATTEMPTS, request_timeout=client.FLEET_EVENTS_TIMEOUT,
                     start_at=window_start, end_at=window_end, account_tz=account_tz,
                     page=page, limit=FLEET_API_PAGE_SIZE)
                 for item in events.items:
@@ -266,7 +418,7 @@ class _ObservationsPuller:
         return result
 
 
-def _to_observation(*, registration: str, vehicle_id: str, route_item: RouteItem) -> dict:
+def _to_observation(*, registration: str, vehicle_id: Optional[str], route_item: RouteItem) -> dict:
     # `source` and the `additional` keys match what the Gundi v1 connector sent, so
     # migrated integrations keep feeding the same sources and subjects.
     return {
