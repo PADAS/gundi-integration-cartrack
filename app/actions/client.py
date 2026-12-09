@@ -247,7 +247,9 @@ async def get_vehicle_list(base_url: str, username: str, password: str) -> Parse
     body = await _get(base_url, "get_vehicle_list_all_details", username=username, password=password,
                       what="vehicle list")
     if body is None:
-        # Reading it as "no vehicles" would skip the Fleet API fallback and report valid credentials.
+        # Not read as "no vehicles", which would report valid credentials and pull nothing. Nor is it
+        # a reason to try the Fleet API: credentials the legacy API refuses get a 401/403 (as in the
+        # Gundi v1 connector), so an empty answer is unexplained and the run fails saying so.
         raise CartrackBadResponse(what="vehicle list", reason="empty response")
     body = _expect(body, list, "vehicle list")
     # One vehicle at a time: one unreadable record must not stop the pull for every other vehicle.
@@ -341,6 +343,10 @@ def to_account_wall_clock(moment: datetime, account_tz: tzinfo) -> str:
     return moment.astimezone(account_tz).strftime(FLEET_API_TIMESTAMP_FORMAT)
 
 
+# How many pages of one window are read when CarTrack gives no page count.
+MAX_UNCOUNTED_EVENT_PAGES = 50
+
+
 async def get_fleet_events_page(base_url: str, username: str, password: str, *, start_at: datetime,
                                 end_at: datetime, account_tz: tzinfo, page: int = 1,
                                 limit: int = 200) -> FleetEventsPage:
@@ -356,15 +362,25 @@ async def get_fleet_events_page(base_url: str, username: str, password: str, *, 
                               "limit": limit,
                               "page": page})
     items, unreadable = [], 0
-    for item in _fleet_data(body, "vehicle events", empty_means_none=True):
+    data = _fleet_data(body, "vehicle events", empty_means_none=True)
+    for item in data:
         route_item = parse_fleet_event(item)
         if route_item:
             items.append(route_item)
         elif not isinstance(item, dict) or _has_position(item, "latitude", "longitude"):
             unreadable += 1  # events without a position (e.g. ignition changes) are expected
     meta = body.get("meta") if isinstance(body, dict) else None
+    last_page = meta.get("last_page") if isinstance(meta, dict) else None
+    if last_page in (None, "", 0):
+        # Without a page count, a full page may not be the last: ask for the next one, which comes
+        # back short (or empty) once the events run out. Stopping here would drop the rest unseen.
+        # Capped, so an endpoint that ignores `page` (every page full) cannot hold the run forever.
+        if len(data) >= limit and page >= MAX_UNCOUNTED_EVENT_PAGES:
+            raise CartrackBadResponse(what="vehicle events",
+                                      reason=f"no page count, and still full after {page} pages")
+        last_page = page + 1 if len(data) >= limit else page
     try:
-        last_page = int((meta.get("last_page") if isinstance(meta, dict) else None) or 1)
+        last_page = int(last_page)
     except (TypeError, ValueError):
         raise CartrackBadResponse(what="vehicle events", reason="unreadable last_page") from None
     return FleetEventsPage(items=items, last_page=last_page, unreadable=unreadable)
@@ -391,7 +407,7 @@ async def check_credentials(base_url: str, username: str, password: str) -> Tupl
     # The pull also needs the route endpoint, which a role may refuse while it allows the list. A few
     # vehicles are tried, as a refusal could be for one vehicle rather than for the endpoint.
     now = datetime.now(timezone.utc)
-    refusal = None
+    refusal = failure = None
     for vehicle in vehicles[:ROUTE_CHECK_VEHICLES]:
         try:
             await get_simple_route(base_url, username, password, registration=vehicle.out_registration,
@@ -399,11 +415,19 @@ async def check_credentials(base_url: str, username: str, password: str) -> Tupl
         except CartrackRequestRejected as e:
             if e.credentials_rejected:
                 refusal = refusal or e
-                continue
-        except CartrackBadResponse:
-            pass
-        # Any answer but a refusal of the credentials shows the legacy API accepts them.
+            else:
+                failure = failure or e
+            continue
+        except CartrackBadResponse as e:
+            failure = failure or e
+            continue
+        # A readable route shows the legacy API serves these credentials (as the pull would: a
+        # vehicle whose route fails is reported on its own, and the others are still pulled).
         return "legacy", len(vehicles)
+    if failure:
+        # No route tried could be read, and not because of the credentials (e.g. a wrong Connection
+        # URL, or CarTrack erring): report it, as the pull would fail the same way.
+        raise failure
     # Every route was refused: the pull can only use the Fleet API. Should that refuse them too, the
     # route refusal says more than the Fleet one about why the legacy API cannot be used.
     try:

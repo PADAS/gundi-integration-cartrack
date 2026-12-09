@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -24,7 +24,7 @@ from app.services.errors import (
 from app.services.gundi import send_observations_to_gundi
 from app.services.state import IntegrationStateManager
 from app.services.url_policy import validate_outbound_url
-from app.services.utils import find_config_for_action, generate_batches
+from app.services.utils import find_config_for_action
 from . import client
 from .client import CartrackBadResponse, CartrackError, CartrackRequestRejected, RouteItem
 from .configurations import AuthenticateConfig, PullObservationsConfig
@@ -58,6 +58,12 @@ RUN_LOCK_TTL_MARGIN_SECONDS = 60
 # Each run stops this far short of now, so events CarTrack is still taking in (which would shift
 # event pages between requests) are read on the next run rather than half-read on this one.
 SETTLE_MARGIN = timedelta(minutes=1)
+# How far ahead of now a time from CarTrack may be and still be taken as a clock running a little fast.
+# A point dated further ahead is skipped, as its time would carry the vehicle's cursor past every
+# real position until then; a status fix further ahead counts as read once a run is through.
+CLOCK_AHEAD_ALLOWANCE = timedelta(minutes=15)
+# How long the end-of-run warnings may take when the run has failed or is being cancelled.
+REPORT_TIMEOUT_SECONDS = 10
 # Held while a pull runs, so a run that outlasts the 5-minute schedule is not overlapped by the next.
 RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 
@@ -270,6 +276,14 @@ async def _pull_observations(integration_id: str, base_url: str, username: str, 
         return await puller.pull_from_legacy_api(vehicles)
     except CartrackError as e:
         raise _as_integration_error(e) from e
+    finally:
+        # Also when the run fails: a count of unreadable points may be what shows CarTrack changed
+        # its format, while the error reported is only the request that failed after it.
+        try:
+            # Bounded, as this also runs when the runner cancels the run at its time limit.
+            await asyncio.wait_for(puller.report_skipped_points(), timeout=REPORT_TIMEOUT_SECONDS)
+        except Exception:
+            logger.exception("Could not report the skipped CarTrack points for integration %s.", integration_id)
 
 
 class _ObservationsPuller:
@@ -283,14 +297,32 @@ class _ObservationsPuller:
         self.password = password
         self.end_at = end_at
         self.lookback_limit = lookback_limit
-        # Records CarTrack sent that could not be read, reported once at the end of the run.
+        # Records CarTrack sent that could not be read, and points dated too far in the future to be
+        # believed; both are reported once at the end of the run.
         self.unreadable_points = 0
+        # Per registration, the times of the points skipped (a set: windows and pages can repeat one).
+        self.future_points: Dict[str, Set[datetime]] = {}
+        self.latest_believable = end_at + SETTLE_MARGIN + CLOCK_AHEAD_ALLOWANCE
 
-    async def warn_about_unreadable_points(self):
+    async def report_skipped_points(self):
         if self.unreadable_points:
             await self.warn(f"{self.unreadable_points} track points from CarTrack could not be read or had "
                             "coordinates out of range, and were skipped. If every point is affected, CarTrack "
                             "may have changed its response format")
+        if self.future_points:
+            count = sum(len(times) for times in self.future_points.values())
+            await self.warn(f"{count} track points from CarTrack are dated more than "
+                            f"{int(CLOCK_AHEAD_ALLOWANCE.total_seconds() // 60)} minutes in the future and were "
+                            "skipped. A tracker's clock may be wrong: its points are skipped until it is fixed",
+                            {"registrations": {registration: max(times).isoformat() for registration, times
+                                               in sorted(self.future_points.items())[:20]}})
+
+    def believable(self, item: RouteItem) -> bool:
+        """Whether a point is not dated too far in the future; those that are, are counted."""
+        if item.o_event_ts <= self.latest_believable:
+            return True
+        self.future_points.setdefault(item.o_registration, set()).add(item.o_event_ts)
+        return False
 
     # Per-vehicle cursor: the time of the latest position sent to Gundi.
 
@@ -336,15 +368,22 @@ class _ObservationsPuller:
         return checked_through, fix
 
     async def send(self, registration: str, vehicle_id: Optional[str], route_items: List[RouteItem]) -> int:
-        """Send a vehicle's positions to Gundi, then move its cursor to the newest one."""
-        if not route_items:
-            return 0
-        observations = [_to_observation(registration=registration, vehicle_id=vehicle_id, route_item=item)
-                        for item in route_items]
-        for batch in generate_batches(observations, OBSERVATIONS_BATCH_SIZE):
-            await send_observations_to_gundi(observations=batch, integration_id=self.integration_id)
-        await self.save_cursor(registration, max(item.o_event_ts for item in route_items))
-        return len(observations)
+        """Send a vehicle's positions to Gundi, oldest first, moving its cursor after each batch, so a
+        batch that fails does not have the ones before it sent again on the next run."""
+        route_items = sorted(route_items, key=lambda item: item.o_event_ts)
+        for start in range(0, len(route_items), OBSERVATIONS_BATCH_SIZE):
+            batch = route_items[start:start + OBSERVATIONS_BATCH_SIZE]
+            observations = [_to_observation(registration=registration, vehicle_id=vehicle_id, route_item=item)
+                            for item in batch]
+            await send_observations_to_gundi(observations=observations, integration_id=self.integration_id)
+            # Up to the batch's newest time, unless the next batch holds another position at that time
+            # (same time, other place): the cursor would then skip it should the next batch fail.
+            following = route_items[start + len(batch)] if start + len(batch) < len(route_items) else None
+            sent_through = [item.o_event_ts for item in batch
+                            if following is None or item.o_event_ts < following.o_event_ts]
+            if sent_through:
+                await self.save_cursor(registration, sent_through[-1])
+        return len(route_items)
 
     async def warn(self, title: str, data: dict = None):
         await log_action_activity(integration_id=self.integration_id, action_id=PULL_OBSERVATIONS_ACTION_ID,
@@ -399,16 +438,14 @@ class _ObservationsPuller:
                     # the vehicle list itself is refused. Its own count of unreadable points starts afresh.
                     logger.info("Legacy CarTrack API refused the route requests, trying the Fleet API.")
                     self.unreadable_points = 0
+                    self.future_points = {}
                     return await self.pull_from_fleet_api()
                 # Nothing worked: report it as the run's error.
                 raise next(iter(failures.values()))
-            await self.warn_about_unreadable_points()
             await self.warn(
                 f"Could not fetch positions for {len(failures)} of {len(vehicles)} vehicles",
                 {"failures": {reg: str(e) or type(e).__name__ for reg, e in list(failures.items())[:20]}},
             )
-        else:
-            await self.warn_about_unreadable_points()
         return {"api": "legacy", "vehicles": len(vehicles), "observations_extracted": sent,
                 "vehicles_failed": len(failures)}
 
@@ -420,7 +457,7 @@ class _ObservationsPuller:
             client.get_simple_route, self.base_url, self.username, self.password,
             registration=registration, start_at=start_at, end_at=end_at)
         # The window start is inclusive, so skip the position the cursor already points at.
-        new_items = [i for i in route_items if cursor is None or i.o_event_ts > cursor]
+        new_items = [i for i in route_items if (cursor is None or i.o_event_ts > cursor) and self.believable(i)]
         return _unique_positions(new_items), route_items.unreadable
 
     async def pull_vehicle_from_legacy_api(self, vehicle: client.VehicleDetails) -> int:
@@ -436,20 +473,25 @@ class _ObservationsPuller:
         # The vehicle list gives each vehicle's latest fix. When it shows nothing newer than the
         # cursor, only the latest window is checked, so a parked vehicle costs one route request per
         # run rather than its whole lookback. Should that window hold anything new after all (the list
-        # lags behind the route data), the whole span is fetched, so nothing before it is skipped.
+        # lags behind the route data), the span before it is fetched too, so nothing there is skipped,
+        # and the window's own points are sent after it rather than requested again. They were read
+        # before that span, so a point CarTrack takes in meanwhile, dated before the newest of them,
+        # is lost: the same limit as for any point it takes in late, here widened by the catch-up.
         # A fix without an offset cannot be compared, so the whole span is fetched.
         latest_fix = vehicle.out_event_ts
         latest_window_start = self.end_at - LEGACY_API_WINDOW
+        latest_items = None
+        span_end = self.end_at
         if latest_fix is not None and latest_fix.tzinfo and latest_fix <= window_start < latest_window_start:
-            new_items, unreadable = await self.new_route_items(registration, cursor, latest_window_start,
-                                                               self.end_at)
-            if not new_items:
-                self.unreadable_points += unreadable
+            latest_items, unreadable = await self.new_route_items(registration, cursor, latest_window_start,
+                                                                  self.end_at)
+            self.unreadable_points += unreadable
+            if not latest_items:
                 return 0
-            # Otherwise the loop below reads this window again, and counts its unreadable points then.
+            span_end = latest_window_start
         sent = 0
-        while window_start < self.end_at:
-            window_end = min(window_start + LEGACY_API_WINDOW, self.end_at)
+        while window_start < span_end:
+            window_end = min(window_start + LEGACY_API_WINDOW, span_end)
             new_items, unreadable = await self.new_route_items(registration, cursor, window_start, window_end)
             self.unreadable_points += unreadable
             sent += await self.send(registration, vehicle.out_vehicle_id, new_items)
@@ -458,6 +500,11 @@ class _ObservationsPuller:
             # Saved per window, so a run the runner cancels part-way still moves the vehicle on.
             progress = await self.save_read_progress(registration, progress, window_end, None)
             window_start = window_end
+        if latest_items is not None:
+            # Both windows hold their shared bound: skip what the loop has just sent.
+            latest_items = [i for i in latest_items if cursor is None or i.o_event_ts > cursor]
+            sent += await self.send(registration, vehicle.out_vehicle_id, latest_items)
+            await self.save_read_progress(registration, progress, self.end_at, None)
         return sent
 
     # Fleet API: one vehicles/status call, then vehicles/events for all vehicles at once.
@@ -550,7 +597,8 @@ class _ObservationsPuller:
                 for item in events.items:
                     registration = item.o_registration
                     if registration in covered and (cursors[registration] is None
-                                                    or item.o_event_ts > cursors[registration]):
+                                                    or item.o_event_ts > cursors[registration]) \
+                            and self.believable(item):
                         route_items.setdefault(registration, []).append(item)
                 if page >= events.last_page:
                     break
@@ -565,16 +613,17 @@ class _ObservationsPuller:
             # Saved per window, so a run the runner cancels part-way still moves these vehicles on.
             for registration in covered_behind:
                 # The fix counts as read only once a window has reached it (the run stops short of now,
-                # and may be cancelled part-way); until then keep the one read before. A fix later than
-                # now (CarTrack's clock ahead of ours) no window can reach: it counts once the last is read.
+                # and may be cancelled part-way); until then keep the one read before. A fix a little
+                # ahead of now (CarTrack's clock running fast) is reached by a later run. One too far
+                # ahead to be believed no window will reach soon: it counts once the last window is read,
+                # rather than keep every run reading this vehicle again until then.
                 fix = fixes.get(registration)
                 reached = fix is not None and (fix <= window_end or (window_end >= self.end_at
-                                                                and fix > self.end_at + SETTLE_MARGIN))
+                                                                and fix > self.latest_believable))
                 progress[registration] = await self.save_read_progress(
                     registration, progress[registration], window_end, fix if reached else None)
 
             window_start = window_end
-        await self.warn_about_unreadable_points()
         return result
 
 
