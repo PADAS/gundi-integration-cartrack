@@ -40,8 +40,9 @@ PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 CHECKED_THROUGH_ACTION_ID = "pull_observations_checked_through"
 
 # CarTrack failures worth retrying within a run: it did not answer, or the connection broke
-# (timeouts, refused or reset connections, protocol errors). Every CarTrack call is a GET.
-TRANSPORT_ERRORS = (httpx.TransportError,)
+# (timeouts, refused or reset connections, protocol errors), or its body arrived garbled (a broken
+# compressed stream). Every CarTrack call is a GET.
+TRANSPORT_ERRORS = (httpx.TransportError, httpx.DecodingError)
 # Not worth retrying: the URL itself is unusable (e.g. no https:// scheme), so every attempt fails alike.
 BAD_URL_ERRORS = (httpx.UnsupportedProtocol, httpx.InvalidURL)
 RETRY_ATTEMPTS = 4
@@ -57,10 +58,6 @@ RUN_LOCK_TTL_MARGIN_SECONDS = 60
 # Each run stops this far short of now, so events CarTrack is still taking in (which would shift
 # event pages between requests) are read on the next run rather than half-read on this one.
 SETTLE_MARGIN = timedelta(minutes=1)
-# A vehicle read again on the Fleet API is read from its cursor, but no further back than this before
-# where its last read stopped: room for positions CarTrack takes in late, without re-reading the whole
-# lookback each time a vehicle reports a fix that is not a position.
-FLEET_REREAD_ALLOWANCE = timedelta(minutes=60)
 # Held while a pull runs, so a run that outlasts the 5-minute schedule is not overlapped by the next.
 RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 
@@ -68,6 +65,12 @@ RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 LEGACY_API_WINDOW = timedelta(minutes=60)
 # Kept small on purpose: large event responses from CarTrack arrive slowly or fail with HTTP 500.
 FLEET_API_WINDOW = timedelta(minutes=15)
+# A vehicle read again is read from its cursor, but no further back than this before where its last
+# read stopped, rather than over the whole lookback each time it reports a fix that is not a position.
+# It leaves room for positions CarTrack takes in late (e.g. a vehicle uploading what it stored while out
+# of coverage) that are newer than the cursor. Known limits: such positions more than this before the
+# last read are not requested, and positions older than the cursor are never sent, however far back.
+REREAD_ALLOWANCE = timedelta(minutes=60)
 FLEET_API_PAGE_SIZE = 200
 # Vehicles whose routes are fetched at once on the legacy API.
 VEHICLE_CONCURRENCY = 10
@@ -122,6 +125,10 @@ async def _call_with_retries(func, *args, attempts: int = RETRY_ATTEMPTS,
         raise CartrackBadUrl(e) from e
     except TRANSPORT_ERRORS as e:
         raise CartrackUnreachable(e) from e
+    except httpx.RequestError as e:
+        # Any other error httpx raises while taking in the answer leaves it unusable.
+        what = func.__name__.removeprefix("get_").removeprefix("check_").replace("_", " ")
+        raise CartrackBadResponse(what=what, reason=str(e)) from e
 
 
 def _as_integration_error(error: CartrackError) -> IntegrationError:
@@ -311,10 +318,22 @@ class _ObservationsPuller:
                                               source_id=registration)
         return _read_time(state, "checked_through"), _read_time(state, "fix")
 
-    async def save_read_progress(self, registration: str, checked_through: datetime, fix: Optional[datetime]):
+    async def save_read_progress(self, registration: str, previous: Tuple[Optional[datetime], Optional[datetime]],
+                                 checked_through: datetime, fix: Optional[datetime]
+                                 ) -> Tuple[datetime, Optional[datetime]]:
+        """Save where a read of a vehicle stopped, never moving it back from `previous` (a read can start
+        before the last one stopped), and the fix it reached, keeping the previous one when it reached
+        none; return what was saved. A fix reached is saved even if older than the previous one, as
+        CarTrack may correct a fix backwards: keeping the newer one would hide every fix until then."""
+        previous_through, previous_fix = previous
+        if previous_through is not None and previous_through > checked_through:
+            checked_through = previous_through
+        if fix is None:
+            fix = previous_fix
         await state_manager.set_state(self.integration_id, CHECKED_THROUGH_ACTION_ID,
                                       {"checked_through": checked_through.isoformat(),
                                        "fix": fix.isoformat() if fix else None}, source_id=registration)
+        return checked_through, fix
 
     async def send(self, registration: str, vehicle_id: Optional[str], route_items: List[RouteItem]) -> int:
         """Send a vehicle's positions to Gundi, then move its cursor to the newest one."""
@@ -407,7 +426,13 @@ class _ObservationsPuller:
     async def pull_vehicle_from_legacy_api(self, vehicle: client.VehicleDetails) -> int:
         registration = vehicle.out_registration
         cursor = await self.load_cursor(registration)
+        progress = await self.load_read_progress(registration)
         window_start = max(cursor or self.lookback_limit, self.lookback_limit)
+        read_to = progress[0]
+        if read_to is not None:
+            # A vehicle whose fixes are not positions never moves its cursor: carry on near where its
+            # last read stopped rather than re-read the whole lookback each run (see REREAD_ALLOWANCE).
+            window_start = max(window_start, read_to - REREAD_ALLOWANCE)
         # The vehicle list gives each vehicle's latest fix. When it shows nothing newer than the
         # cursor, only the latest window is checked, so a parked vehicle costs one route request per
         # run rather than its whole lookback. Should that window hold anything new after all (the list
@@ -430,6 +455,8 @@ class _ObservationsPuller:
             sent += await self.send(registration, vehicle.out_vehicle_id, new_items)
             if new_items:
                 cursor = new_items[-1].o_event_ts
+            # Saved per window, so a run the runner cancels part-way still moves the vehicle on.
+            progress = await self.save_read_progress(registration, progress, window_end, None)
             window_start = window_end
         return sent
 
@@ -468,7 +495,7 @@ class _ObservationsPuller:
             if registration in fixes:
                 # From the cursor, so a position CarTrack took in late is still found, but within the
                 # allowance before the last read rather than as far back as the lookback.
-                return max(cursor_floor(registration), read_to - FLEET_REREAD_ALLOWANCE)
+                return max(cursor_floor(registration), read_to - REREAD_ALLOWANCE)
             # Without a fix nothing says the vehicle has anything new: carry on where the last read stopped.
             return max(cursor_floor(registration), read_to)
 
@@ -477,9 +504,10 @@ class _ObservationsPuller:
                 return True
             # A newer fix than the cursor, and not the one the vehicle had when it was last read: a fix
             # that is not a position (e.g. an ignition change) never moves the cursor, so it would
-            # otherwise count as new on every run. A position taken in late changes the fix.
+            # otherwise count as new on every run. A position taken in late changes the fix. Any change
+            # counts, not only a later fix, so a fix CarTrack corrects backwards is still read.
             fix_at, (_, fix_read) = fixes[registration], progress[registration]
-            return fix_at > cursor_floor(registration) and (fix_read is None or fix_at > fix_read)
+            return fix_at > cursor_floor(registration) and (fix_read is None or fix_at != fix_read)
 
         # Cursors are per vehicle, so start from the vehicle that is furthest behind among those
         # with a fix we have not seen yet. A vehicle that is up to date must not hide another's data.
@@ -537,10 +565,13 @@ class _ObservationsPuller:
             # Saved per window, so a run the runner cancels part-way still moves these vehicles on.
             for registration in covered_behind:
                 # The fix counts as read only once a window has reached it (the run stops short of now,
-                # and may be cancelled part-way); until then keep the one read before.
+                # and may be cancelled part-way); until then keep the one read before. A fix later than
+                # now (CarTrack's clock ahead of ours) no window can reach: it counts once the last is read.
                 fix = fixes.get(registration)
-                fix_read = fix if fix is not None and fix <= window_end else progress[registration][1]
-                await self.save_read_progress(registration, window_end, fix_read)
+                reached = fix is not None and (fix <= window_end or (window_end >= self.end_at
+                                                                and fix > self.end_at + SETTLE_MARGIN))
+                progress[registration] = await self.save_read_progress(
+                    registration, progress[registration], window_end, fix if reached else None)
 
             window_start = window_end
         await self.warn_about_unreadable_points()

@@ -17,7 +17,7 @@ import respx
 import stamina
 
 from app import settings
-from app.actions import handlers
+from app.actions import client, handlers
 from app.services.activity_logger import ephemeral_run
 from app.actions.configurations import AuthenticateConfig, PullObservationsConfig
 from app.services.errors import (
@@ -1894,3 +1894,168 @@ async def test_falling_back_to_the_fleet_api_warns_about_unreadable_points_once(
     await pull(make_integration())
 
     assert len([t for t in activity_warnings(activity) if "could not be read" in t]) == 1
+
+
+# Review of the third PR round
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_route_bounds_are_sent_in_utc(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[legacy_vehicle("ABC123")]))
+    route = respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[]))
+
+    await client.get_simple_route(API_ROOT, "user", "key", registration="ABC123",
+                                  start_at=minutes_ago(10).astimezone(SAST), end_at=minutes_ago(5))
+
+    params = route.calls.last.request.url.params
+    assert params["start_ts"].endswith("+00:00") and params["end_ts"].endswith("+00:00")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_legacy_vehicle_whose_newest_fix_is_not_a_position_is_read_from_its_last_read(
+        state, sent, activity):
+    integration = make_integration()
+    # The list shows a fix newer than the cursor on each run, but the route has no point for it.
+    fixes = iter([minutes_ago(3), minutes_ago(2)])
+    respx.get(LEGACY_LIST_URL).mock(side_effect=lambda request: httpx.Response(200, json=[
+        legacy_vehicle("ABC123", out_event_ts=cartrack_ts(next(fixes)))]))
+    route = respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[]))
+
+    await pull(integration, lookback_minutes=1440)
+    first_run = route.call_count
+    await pull(integration, lookback_minutes=1440)
+
+    assert first_run == 24  # its span is read once
+    # Then from one window before where that read stopped, not over the whole lookback again.
+    assert route.call_count - first_run == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_read_progress_never_moves_back(state, sent, activity):
+    integration = make_integration()
+    checked_through, fix_read = minutes_ago(5), minutes_ago(10)
+    state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "AHEAD")] = {
+        "checked_through": checked_through.isoformat(), "fix": fix_read.isoformat()}
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    # FIRST has never been read, so the run starts at the lookback, well before where AHEAD's last
+    # read stopped; AHEAD has a new fix, so it is covered from its first window.
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [
+        status_item("FIRST", 1, minutes_ago(3)), status_item("AHEAD", 2, minutes_ago(3))]}))
+    # The run fails after its first window.
+    respx.get(EVENTS_URL).mock(side_effect=[events_page([])] + [httpx.Response(500)] * 5)
+
+    with pytest.raises(Exception):
+        await pull(integration)
+
+    progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "AHEAD")]
+    assert datetime.fromisoformat(progress["checked_through"]) == checked_through
+    assert datetime.fromisoformat(progress["fix"]) == fix_read
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fleet_fix_later_than_now_counts_as_read_once_the_run_is_through(state, sent, activity):
+    integration = make_integration()
+    fix = (datetime.now(timezone.utc) + timedelta(minutes=10)).replace(microsecond=0)  # CarTrack's clock ahead
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [status_item("ABC123", 77, fix)]}))
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+
+    await pull(integration)
+    first_run = events.call_count
+    await pull(integration)
+
+    progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")]
+    assert datetime.fromisoformat(progress["fix"]) == fix
+    assert first_run > 0 and events.call_count == first_run
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_garbled_body_is_retried(state, sent, activity):
+    vehicle_list = respx.get(LEGACY_LIST_URL).mock(side_effect=httpx.DecodingError("broken gzip stream"))
+
+    with pytest.raises(IntegrationConnectionError):
+        await pull(make_integration())
+
+    assert vehicle_list.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_other_request_errors_are_bad_responses(state, sent, activity):
+    vehicle_list = respx.get(LEGACY_LIST_URL).mock(side_effect=httpx.TooManyRedirects("redirect loop"))
+
+    with pytest.raises(IntegrationBadResponseError, match="vehicle list"):
+        await pull(make_integration())
+
+    assert vehicle_list.call_count == 1
+
+
+def refuse_routes_for(*registrations):
+    def answer(request):
+        if request.url.params["reg"] in registrations:
+            return ROLE_REJECTION
+        return httpx.Response(200, json=[])
+    return answer
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_check_credentials_is_legacy_when_any_route_is_allowed():
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
+        legacy_vehicle("A", "1"), legacy_vehicle("B", "2")]))
+    respx.get(LEGACY_ROUTE_URL).mock(side_effect=refuse_routes_for("A"))
+    status = respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": []}))
+
+    assert await client.check_credentials(API_ROOT, "user", "key") == ("legacy", 2)
+    assert not status.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_check_credentials_is_fleet_when_every_route_tried_is_refused():
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
+        legacy_vehicle(r, str(i)) for i, r in enumerate("ABCDE")]))
+    routes = respx.get(LEGACY_ROUTE_URL).mock(side_effect=refuse_routes_for(*"ABCDE"))
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [
+        status_item("A", 0, minutes_ago(3))]}))
+
+    assert await client.check_credentials(API_ROOT, "user", "key") == ("fleet", 1)
+    assert routes.call_count == client.ROUTE_CHECK_VEHICLES
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_check_credentials_reports_the_route_refusal_when_fleet_refuses_too():
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[legacy_vehicle("A")]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=ROLE_REJECTION)
+
+    with pytest.raises(client.CartrackRequestRejected) as raised:
+        await client.check_credentials(API_ROOT, "user", "key")
+
+    assert raised.value.what == "vehicle route"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fleet_fix_corrected_backwards_is_read(state, sent, activity):
+    integration = make_integration()
+    future_fix = (datetime.now(timezone.utc) + timedelta(minutes=10)).replace(microsecond=0)
+    corrected = minutes_ago(3)
+    fixes = iter([future_fix, corrected])
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(side_effect=lambda request: httpx.Response(200, json={"data": [
+        status_item("ABC123", 77, next(fixes))]}))
+    respx.get(EVENTS_URL).mock(side_effect=lambda request: events_page([]))
+
+    await pull(integration)
+    respx.get(EVENTS_URL).mock(return_value=events_page([event("ABC123", 77, corrected)]))
+    await pull(integration)
+
+    assert sent_times(sent) == [corrected]
+    progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")]
+    assert datetime.fromisoformat(progress["fix"]) == corrected

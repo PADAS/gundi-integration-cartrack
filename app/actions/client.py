@@ -264,10 +264,12 @@ async def get_simple_route(base_url: str, username: str, password: str, *, regis
     Points without a position are skipped; points with one that cannot be read are skipped and
     counted in `unreadable`, so a change in CarTrack's format does not pass for "no data".
     """
-    # ISO 8601 with the offset, as the Gundi v1 connector sent them.
+    # ISO 8601 with the offset, as the Gundi v1 connector sent them; both in UTC, so the two bounds
+    # always carry the same offset whatever time zones the callers' datetimes are in.
     body = await _get(base_url, "get_simple_route", username=username, password=password,
                       what="vehicle route",
-                      params={"start_ts": start_at.isoformat(), "end_ts": end_at.isoformat(), "reg": registration})
+                      params={"start_ts": start_at.astimezone(timezone.utc).isoformat(),
+                              "end_ts": end_at.astimezone(timezone.utc).isoformat(), "reg": registration})
     items, unreadable = [], 0
     for item in _expect(body, list, "vehicle route"):
         try:
@@ -368,6 +370,10 @@ async def get_fleet_events_page(base_url: str, username: str, password: str, *, 
     return FleetEventsPage(items=items, last_page=last_page, unreadable=unreadable)
 
 
+# How many vehicles check_credentials tries the route endpoint with.
+ROUTE_CHECK_VEHICLES = 3
+
+
 async def check_credentials(base_url: str, username: str, password: str) -> Tuple[str, int]:
     """Which API the credentials may use, and how many vehicles they see there.
 
@@ -380,16 +386,29 @@ async def check_credentials(base_url: str, username: str, password: str) -> Tupl
         if not e.credentials_rejected:
             raise
         return "fleet", len(await get_fleet_vehicle_status(base_url, username, password))
-    if vehicles:
-        # The pull also needs the route endpoint, which a role may refuse while it allows the list.
-        now = datetime.now(timezone.utc)
+    if not vehicles:
+        return "legacy", 0
+    # The pull also needs the route endpoint, which a role may refuse while it allows the list. A few
+    # vehicles are tried, as a refusal could be for one vehicle rather than for the endpoint.
+    now = datetime.now(timezone.utc)
+    refusal = None
+    for vehicle in vehicles[:ROUTE_CHECK_VEHICLES]:
         try:
-            await get_simple_route(base_url, username, password, registration=vehicles[0].out_registration,
+            await get_simple_route(base_url, username, password, registration=vehicle.out_registration,
                                    start_at=now - timedelta(minutes=1), end_at=now)
         except CartrackRequestRejected as e:
             if e.credentials_rejected:
-                return "fleet", len(await get_fleet_vehicle_status(base_url, username, password))
-            # Any other answer still shows the legacy API accepted the credentials.
+                refusal = refusal or e
+                continue
         except CartrackBadResponse:
             pass
-    return "legacy", len(vehicles)
+        # Any answer but a refusal of the credentials shows the legacy API accepts them.
+        return "legacy", len(vehicles)
+    # Every route was refused: the pull can only use the Fleet API. Should that refuse them too, the
+    # route refusal says more than the Fleet one about why the legacy API cannot be used.
+    try:
+        return "fleet", len(await get_fleet_vehicle_status(base_url, username, password))
+    except CartrackRequestRejected as e:
+        if not e.credentials_rejected:
+            raise
+        raise refusal from e
