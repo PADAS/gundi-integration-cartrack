@@ -1076,12 +1076,22 @@ async def test_the_run_lock_is_released_after_the_run(state, sent, activity, lis
 # Second review round
 
 @pytest.mark.asyncio
-async def test_a_base_url_without_a_scheme_is_a_configuration_error_and_not_retried(state, sent, activity, mocker):
-    # Real httpx: it refuses the URL before connecting anywhere (respx would not reproduce that).
+async def test_a_base_url_without_a_scheme_is_a_configuration_error_and_not_requested(state, sent, activity, mocker):
     get = mocker.spy(httpx.AsyncClient, "get")
 
     with pytest.raises(IntegrationConfigurationError, match="https://"):
         await pull(make_integration(base_url="fleetapi-za.cartrack.example/rest"))
+
+    assert get.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_url_httpx_cannot_use_is_a_configuration_error_and_not_retried(mocker):
+    # Real httpx: it refuses the URL before connecting anywhere (respx would not reproduce that).
+    get = mocker.spy(httpx.AsyncClient, "get")
+
+    with pytest.raises(handlers.CartrackBadUrl):
+        await handlers._call_with_retries(handlers.client.get_vehicle_list, "ftp://fleetapi.example/rest", "u", "p")
 
     assert get.call_count == 1
 
@@ -1157,3 +1167,113 @@ async def test_an_empty_route_body_means_no_points(state, sent, activity, body):
     result = await pull(make_integration())
 
     assert result["observations_extracted"] == 0 and result["vehicles_failed"] == 0
+
+
+# Third review round: http base URL, CarTrack 5xx and 429
+
+@pytest.mark.asyncio
+async def test_an_http_base_url_is_a_configuration_error_and_not_requested(state, sent, activity, mocker):
+    get = mocker.spy(httpx.AsyncClient, "get")
+
+    with pytest.raises(IntegrationConfigurationError, match="https://"):
+        await pull(make_integration(base_url="http://fleetapi-za.cartrack.example/rest"))
+
+    assert get.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_auth_with_an_http_base_url_is_invalid(mocker):
+    get = mocker.spy(httpx.AsyncClient, "get")
+
+    result = await handlers.action_auth(
+        integration=make_integration(base_url="http://fleetapi-za.cartrack.example/rest"),
+        action_config=AuthenticateConfig(username="TEST00001", password="not-a-real-key"))
+
+    assert result["valid_credentials"] is False and "https://" in result["error"]
+    assert get.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_an_https_connection_url_is_used_even_when_the_base_url_is_http(state, sent, activity):
+    vehicle_list = respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[]))
+
+    await pull(make_integration(base_url="http://wrong-region.cartrack.example/rest", connection_url=API_ROOT))
+
+    assert vehicle_list.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("status", [500, 502, 503, 429])
+async def test_cartrack_faults_and_throttling_are_retried(state, sent, activity, status):
+    vehicle_list = respx.get(LEGACY_LIST_URL).mock(side_effect=[
+        httpx.Response(status, text="try again"), httpx.Response(200, json=[])])
+
+    result = await pull(make_integration())
+
+    assert result["vehicles"] == 0
+    assert vehicle_list.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("status", [400, 404])
+async def test_other_rejections_are_not_retried(state, sent, activity, status):
+    vehicle_list = respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(status, text="no"))
+
+    with pytest.raises(IntegrationBadResponseError):
+        await pull(make_integration())
+
+    assert vehicle_list.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_credentials_rejection_is_not_retried(state, sent, activity):
+    vehicle_list = respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    status_route = respx.get(STATUS_URL).mock(return_value=httpx.Response(401, json={"error": {"message": "Bad"}}))
+
+    with pytest.raises(IntegrationAuthError):
+        await pull(make_integration())
+
+    assert vehicle_list.call_count == 1 and status_route.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_an_events_page_that_fails_with_500_once_is_retried(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    at = minutes_ago(3)
+    calls = []
+
+    def first_call_fails(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(500, text="response too large")
+        return events_page([event("ABC123", 77, at)])
+
+    events = respx.get(EVENTS_URL).mock(side_effect=first_call_fails)
+
+    result = await pull(make_integration())
+
+    assert result["observations_extracted"] == 1
+    # The 45-minute lookback is three 15-minute windows; the first window's request is retried.
+    assert events.call_count == 4
+    assert calls[0].url.params["start_timestamp"] == calls[1].url.params["start_timestamp"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_an_events_page_that_keeps_failing_with_500_is_a_bad_response(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    events = respx.get(EVENTS_URL).mock(return_value=httpx.Response(500, text="response too large"))
+
+    with pytest.raises(IntegrationBadResponseError, match="500"):
+        await pull(make_integration())
+
+    assert events.call_count == 2  # attempts are capped at 2 in tests

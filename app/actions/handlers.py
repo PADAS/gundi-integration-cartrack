@@ -2,6 +2,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import httpx
 import pydantic
@@ -85,6 +86,10 @@ class CartrackBadUrl(CartrackError):
 
 
 def _is_retryable(error: Exception) -> bool:
+    if isinstance(error, CartrackRequestRejected):
+        # CarTrack's own faults and throttling can pass: large event responses are known to fail
+        # with HTTP 500 now and then. Other statuses (e.g. 401, 404) would only repeat.
+        return error.status_code >= 500 or error.status_code == 429
     return isinstance(error, TRANSPORT_ERRORS) and not isinstance(error, BAD_URL_ERRORS)
 
 
@@ -146,6 +151,12 @@ def _get_credentials(integration: Integration, auth_config: Optional[Authenticat
         raise IntegrationConfigurationError(
             "The integration has no CarTrack API URL: set the Connection URL in its Authentication settings, "
             "or the integration's base URL (e.g. https://fleetapi-za.cartrack.com/rest).")
+    # Every request carries the login and API key as HTTP Basic auth, so whichever URL is used must be
+    # https. The Connection URL's validator already ensures it; this covers the base URL fallback.
+    if urlparse(base_url).scheme.lower() != "https":
+        raise IntegrationConfigurationError(
+            "The CarTrack API URL must be a full URL starting with https:// "
+            "(e.g. https://fleetapi-za.cartrack.com/rest): check the integration's base URL.")
     return base_url, auth_config.username, auth_config.password.get_secret_value()
 
 
