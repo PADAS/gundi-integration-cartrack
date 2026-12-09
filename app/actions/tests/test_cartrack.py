@@ -1812,7 +1812,7 @@ async def test_a_fleet_vehicle_whose_newest_fix_is_not_a_position_does_not_hold_
 @respx.mock
 async def test_a_fleet_vehicle_whose_fix_is_unchanged_and_not_a_position_is_not_read_again(state, sent, activity):
     integration = make_integration()
-    fix = minutes_ago(2)
+    fix = minutes_ago(20)  # longer ago than FIX_EVENT_GRACE: its event is not still to come
     respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
     respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [status_item("IGNITION", 1, fix)]}))
     events = respx.get(EVENTS_URL).mock(return_value=events_page([event("IGNITION", 1, fix, lat=None, lon=None)]))
@@ -1861,7 +1861,7 @@ async def test_a_fix_newer_than_the_windows_read_is_not_marked_read(state, sent,
 @respx.mock
 async def test_a_fix_reached_by_a_window_is_marked_read(state, sent, activity):
     integration = make_integration()
-    fix = minutes_ago(5)
+    fix = minutes_ago(20)  # passed by a window longer than FIX_EVENT_GRACE ago
     respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
     respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [status_item("ABC123", 77, fix)]}))
     respx.get(EVENTS_URL).mock(return_value=events_page([]))
@@ -2156,26 +2156,6 @@ async def test_unreadable_points_are_reported_when_the_run_fails(state, sent, ac
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_fleet_events_without_a_page_count_are_paged_until_a_short_page(state, sent, activity):
-    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
-    respx.get(STATUS_URL).mock(return_value=httpx.Response(
-        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
-    start = minutes_ago(30)
-    times = [start + timedelta(seconds=5 * i) for i in range(205)]
-    pages = {"1": [event("ABC123", 77, at) for at in times[:200]],
-             "2": [event("ABC123", 77, at) for at in times[200:]]}
-    events = respx.get(EVENTS_URL).mock(side_effect=lambda request: httpx.Response(
-        200, json={"data": pages.get(request.url.params["page"], [])}))  # no "meta"
-
-    await pull(make_integration())
-
-    pages_requested = {call.request.url.params["page"] for call in events.calls}
-    assert pages_requested == {"1", "2"}  # and not past the short page
-    assert sorted(sent_times(sent)) == times
-
-
-@pytest.mark.asyncio
-@respx.mock
 @pytest.mark.parametrize("meta", [{}, {"last_page": ""}, {"last_page": None}])
 async def test_fleet_events_with_a_full_last_page_and_no_page_count_end_at_an_empty_page(
         state, sent, activity, meta):
@@ -2200,14 +2180,32 @@ async def test_fleet_events_paging_without_a_page_count_is_capped(state, sent, a
     respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
     respx.get(STATUS_URL).mock(return_value=httpx.Response(
         200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
-    start = minutes_ago(30)
-    full_page = [event("ABC123", 77, start + timedelta(seconds=i)) for i in range(200)]
-    events = respx.get(EVENTS_URL).mock(return_value=httpx.Response(200, json={"data": full_page}))  # page ignored
+    start = minutes_ago(14)
+    # Every page different and none empty: it would go on for good.
+    events = respx.get(EVENTS_URL).mock(side_effect=lambda request: httpx.Response(200, json={"data": [
+        event("ABC123", 77, start + timedelta(seconds=int(request.url.params["page"])))]}))
 
-    with pytest.raises(IntegrationBadResponseError, match="still full"):
-        await pull(make_integration())
+    await pull(make_integration(), lookback_minutes=15)  # one window
 
-    assert events.call_count == client.MAX_UNCOUNTED_EVENT_PAGES
+    # The pages read are sent, and the run carries on rather than fail on this window every run.
+    assert events.call_count == handlers.MAX_UNCOUNTED_EVENT_PAGES
+    assert len(sent_times(sent)) == handlers.MAX_UNCOUNTED_EVENT_PAGES
+    assert len([t for t in activity_warnings(activity) if "no page count" in t]) == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_fleet_events_from_an_endpoint_that_ignores_the_page_stop_at_the_repeat(state, sent, activity):
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    at = minutes_ago(10)
+    events = respx.get(EVENTS_URL).mock(return_value=httpx.Response(200, json={"data": [event("ABC123", 77, at)]}))
+
+    await pull(make_integration(), lookback_minutes=15)
+
+    assert events.call_count == 2 and sent_times(sent) == [at]
+    assert not any("no page count" in t for t in activity_warnings(activity))
 
 
 @pytest.mark.asyncio
@@ -2272,9 +2270,245 @@ async def test_a_fleet_fix_a_little_ahead_counts_as_read_once_a_run_reaches_it(s
     respx.get(EVENTS_URL).mock(return_value=events_page([]))
 
     await pull(integration)
-    # A later run, once the fix is in the past: its windows now reach it.
-    monkeypatch.setattr(handlers, "SETTLE_MARGIN", timedelta(minutes=-5))
+    # A later run, once the fix is FIX_EVENT_GRACE in the past: its windows now reach it.
+    monkeypatch.setattr(handlers, "SETTLE_MARGIN", timedelta(minutes=-20))
     await pull(integration)
 
     progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")]
     assert datetime.fromisoformat(progress["fix"]) == fix
+
+
+# Review of the fifth PR round
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_fleet_events_without_a_page_count_are_read_until_an_empty_page(state, sent, activity):
+    # CarTrack may serve fewer than the requested 200 per page: a short page is not taken as the last.
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    start = minutes_ago(30)
+    times = [start + timedelta(seconds=5 * i) for i in range(250)]
+    pages = {"1": times[:100], "2": times[100:200], "3": times[200:]}
+    respx.get(EVENTS_URL).mock(side_effect=lambda request: httpx.Response(200, json={
+        "data": [event("ABC123", 77, at) for at in pages.get(request.url.params["page"], [])]}))
+
+    await pull(make_integration())
+
+    assert sorted(sent_times(sent)) == times
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_points_at_zero_zero_are_skipped_as_without_a_position(state, sent, activity):
+    good = minutes_ago(3)
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[legacy_vehicle("ABC123")]))
+    respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[
+        {**route_point("ABC123", minutes_ago(5)), "o_latitude": 0, "o_longitude": 0},
+        {**route_point("ABC123", minutes_ago(4)), "o_latitude": "0.000000", "o_longitude": "0.000000"},
+        route_point("ABC123", good)]))
+
+    await pull(make_integration())
+
+    assert sent_times(sent) == [good]
+    assert not any("could not be read" in t for t in activity_warnings(activity))  # not a format change
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_fleet_events_at_zero_zero_are_skipped_as_without_a_position(state, sent, activity):
+    good = minutes_ago(3)
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [status_item("ABC123", 77, good)]}))
+    respx.get(EVENTS_URL).mock(return_value=events_page([
+        event("ABC123", 77, minutes_ago(4), lat=0, lon=0), event("ABC123", 77, good)]))
+
+    await pull(make_integration())
+
+    assert sent_times(sent) == [good]
+    assert not any("could not be read" in t for t in activity_warnings(activity))
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("max_time, released", [
+    (0, True),        # just past the limit (cancelled, then cleaned up): the lock is still its own
+    (-1000, False),   # long past it: a later run may hold the lock by now
+])
+async def test_the_lock_is_released_only_while_it_cannot_have_expired(state, sent, activity, mocker,
+                                                                      max_time, released):
+    integration = make_integration()
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[]))
+    mocker.patch.object(settings, "MAX_ACTION_EXECUTION_TIME", max_time)
+
+    await pull(integration)
+
+    lock_key = (str(integration.id), "pull_observations", handlers.RUN_LOCK_SOURCE_ID)
+    assert (lock_key not in state.values) is released
+
+
+def set_read_progress(state, integration, registration, checked_through, caught_up):
+    state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, registration)] = {
+        "checked_through": checked_through.isoformat(), "fix": None, "caught_up": caught_up}
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("caught_up, reread", [(True, handlers.REREAD_ALLOWANCE), (False, timedelta(0))])
+async def test_a_fleet_vehicle_still_catching_up_carries_on_where_it_stopped(state, sent, activity,
+                                                                            caught_up, reread):
+    integration = make_integration()
+    read_to = minutes_ago(180)
+    set_read_progress(state, integration, "ABC123", read_to, caught_up)
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+
+    await pull(integration, lookback_minutes=1440)
+
+    # Re-read from the allowance before the last read only once caught up; otherwise a catch-up
+    # that reads no more than the allowance per run would never end.
+    assert events.calls[0].request.url.params["start_timestamp"] == local_wall_clock(read_to - reread)
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("caught_up, reread", [(True, handlers.REREAD_ALLOWANCE), (False, timedelta(0))])
+async def test_a_legacy_vehicle_still_catching_up_carries_on_where_it_stopped(state, sent, activity,
+                                                                             caught_up, reread):
+    integration = make_integration()
+    read_to = minutes_ago(180)
+    set_read_progress(state, integration, "ABC123", read_to, caught_up)
+    respx.get(LEGACY_LIST_URL).mock(return_value=httpx.Response(200, json=[
+        legacy_vehicle("ABC123", out_event_ts=cartrack_ts(minutes_ago(3)))]))
+    route = respx.get(LEGACY_ROUTE_URL).mock(return_value=httpx.Response(200, json=[]))
+
+    await pull(integration, lookback_minutes=1440)
+
+    assert datetime.fromisoformat(route.calls[0].request.url.params["start_ts"]) == read_to - reread
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_run_that_stops_part_way_is_not_caught_up(state, sent, activity):
+    integration = make_integration()
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    respx.get(EVENTS_URL).mock(side_effect=[events_page([])] + [httpx.Response(500)] * 10)
+
+    with pytest.raises(IntegrationBadResponseError):
+        await pull(integration, lookback_minutes=1440)  # stops about a day short of the run's end
+    progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")]
+    assert progress["caught_up"] is False
+    stopped_at = datetime.fromisoformat(progress["checked_through"])
+
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+    first_run = events.call_count  # the same route as the first run's
+    await pull(integration, lookback_minutes=1440)
+    assert events.calls[first_run].request.url.params["start_timestamp"] == local_wall_clock(stopped_at)
+    progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")]
+    assert progress["caught_up"] is True
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fleet_fix_whose_event_comes_late_is_still_read(state, sent, activity):
+    integration = make_integration()
+    fix = minutes_ago(3)
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(200, json={"data": [status_item("ABC123", 77, fix)]}))
+    # The status shows the fix before its event can be read.
+    respx.get(EVENTS_URL).mock(return_value=events_page([]))
+    await pull(integration)
+
+    respx.get(EVENTS_URL).mock(return_value=events_page([event("ABC123", 77, fix)]))
+    await pull(integration)
+
+    assert sent_times(sent) == [fix]
+    progress = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")]
+    assert datetime.fromisoformat(progress["fix"]) == fix  # read once the cursor reached it
+
+
+
+def read_progress(state, integration, registration):
+    saved = state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, registration)]
+    return datetime.fromisoformat(saved["checked_through"]), saved["caught_up"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_reread_that_stops_before_the_last_read_resumes_there(state, sent, activity):
+    # Otherwise a run that cannot get through the re-read before it is stopped would start the same
+    # re-read again on every run, and never reach the present.
+    integration = make_integration()
+    read_to = minutes_ago(120)
+    set_read_progress(state, integration, "ABC123", read_to, True)
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    respx.get(EVENTS_URL).mock(side_effect=[events_page([])] + [httpx.Response(500)] * 10)
+
+    with pytest.raises(IntegrationBadResponseError):
+        await pull(integration, lookback_minutes=1440)
+    assert read_progress(state, integration, "ABC123") == (read_to, False)
+
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+    first_run = events.call_count  # the same route as the first run's
+    await pull(integration, lookback_minutes=1440)
+    assert events.calls[first_run].request.url.params["start_timestamp"] == local_wall_clock(read_to)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_run_that_fails_near_its_end_keeps_the_reread_allowance(state, sent, activity):
+    integration = make_integration()
+    set_read_progress(state, integration, "ABC123", minutes_ago(50), True)
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    # Reads from 110 minutes back and fails on its last window, within the allowance of its end.
+    respx.get(EVENTS_URL).mock(side_effect=[events_page([])] * 6 + [httpx.Response(500)] * 10)
+
+    with pytest.raises(IntegrationBadResponseError):
+        await pull(integration, lookback_minutes=1440)
+    stopped_at, caught_up = read_progress(state, integration, "ABC123")
+    assert caught_up is True
+
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+    first_run = events.call_count  # the same route as the first run's
+    await pull(integration, lookback_minutes=1440)
+    assert events.calls[first_run].request.url.params["start_timestamp"] == local_wall_clock(
+        stopped_at - handlers.REREAD_ALLOWANCE)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_read_progress_saved_before_caught_up_was_kept_counts_as_caught_up(state, sent, activity):
+    integration = make_integration()
+    read_to = minutes_ago(180)
+    state.values[(str(integration.id), handlers.CHECKED_THROUGH_ACTION_ID, "ABC123")] = {
+        "checked_through": read_to.isoformat(), "fix": None}
+    respx.get(LEGACY_LIST_URL).mock(return_value=ROLE_REJECTION)
+    respx.get(STATUS_URL).mock(return_value=httpx.Response(
+        200, json={"data": [status_item("ABC123", 77, minutes_ago(3))]}))
+    events = respx.get(EVENTS_URL).mock(return_value=events_page([]))
+
+    await pull(integration, lookback_minutes=1440)
+
+    assert events.calls[0].request.url.params["start_timestamp"] == local_wall_clock(
+        read_to - handlers.REREAD_ALLOWANCE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", [timedelta(0), timedelta(minutes=30)])
+async def test_a_read_that_does_not_pass_the_last_one_keeps_its_progress(state, earlier):
+    end_at = minutes_ago(1)
+    puller = handlers._ObservationsPuller(integration_id="i", base_url=API_ROOT, username="u", password="p",
+                                          end_at=end_at, lookback_limit=end_at - timedelta(days=1))
+    previous = handlers.ReadProgress(minutes_ago(120), None, False)
+
+    saved = await puller.save_read_progress("ABC123", previous, previous.checked_through - earlier, None)
+
+    assert saved == previous

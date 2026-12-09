@@ -13,6 +13,8 @@ This module is independent of Gundi: functions take plain values, return
 plain models, and raise the exceptions below (or httpx transport errors when
 CarTrack cannot be reached). Retries are the caller's concern.
 """
+import hashlib
+import json
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, List, Optional, Tuple
 
@@ -113,6 +115,13 @@ class RouteItem(pydantic.BaseModel):
             raise ValueError("longitude out of range")
         return value
 
+    @pydantic.root_validator(skip_on_failure=True)
+    def not_null_island(cls, values: dict) -> dict:
+        # Read as no position (see _has_position), so such a point is skipped rather than sent.
+        if _is_null_island(values.get("o_latitude"), values.get("o_longitude")):
+            raise ValueError("no position (0, 0)")
+        return values
+
     @pydantic.validator("o_event_ts")
     def assume_utc_when_naive(cls, value: datetime) -> datetime:
         # CarTrack sends an offset (e.g. "2026-12-01 17:27:37+02"). Should one ever be missing,
@@ -143,6 +152,12 @@ class Parsed(list):
 class FleetEventsPage(pydantic.BaseModel):
     items: List[RouteItem]
     last_page: int = 1
+    # Whether CarTrack gave the page count. Without it, last_page is a guess: the next page, until
+    # one comes back empty.
+    counted: bool = True
+    # Without a page count, a fingerprint of the page's records: an endpoint that ignores `page` sends
+    # the same page every time, and the caller stops when one repeats.
+    digest: str = ""
     # Events with a position that could not be read (events without one are expected and not counted).
     unreadable: int = 0
 
@@ -217,7 +232,18 @@ def _fleet_data(body: Any, what: str, *, empty_means_none: bool) -> list:
 
 
 def _has_position(item: dict, latitude: str, longitude: str) -> bool:
-    return all(item.get(key) not in (None, "") for key in (latitude, longitude))
+    values = [item.get(key) for key in (latitude, longitude)]
+    if any(value in (None, "") for value in values):
+        return False
+    return not _is_null_island(*values)
+
+
+def _is_null_island(latitude: Any, longitude: Any) -> bool:
+    """Whether a position is exactly 0, 0: what trackers commonly report without a GPS fix."""
+    try:
+        return float(latitude) == 0 and float(longitude) == 0
+    except (TypeError, ValueError):
+        return False
 
 
 # Legacy API
@@ -343,10 +369,6 @@ def to_account_wall_clock(moment: datetime, account_tz: tzinfo) -> str:
     return moment.astimezone(account_tz).strftime(FLEET_API_TIMESTAMP_FORMAT)
 
 
-# How many pages of one window are read when CarTrack gives no page count.
-MAX_UNCOUNTED_EVENT_PAGES = 50
-
-
 async def get_fleet_events_page(base_url: str, username: str, password: str, *, start_at: datetime,
                                 end_at: datetime, account_tz: tzinfo, page: int = 1,
                                 limit: int = 200) -> FleetEventsPage:
@@ -372,13 +394,11 @@ async def get_fleet_events_page(base_url: str, username: str, password: str, *, 
     meta = body.get("meta") if isinstance(body, dict) else None
     last_page = meta.get("last_page") if isinstance(meta, dict) else None
     if last_page in (None, "", 0):
-        # Without a page count, a full page may not be the last: ask for the next one, which comes
-        # back short (or empty) once the events run out. Stopping here would drop the rest unseen.
-        # Capped, so an endpoint that ignores `page` (every page full) cannot hold the run forever.
-        if len(data) >= limit and page >= MAX_UNCOUNTED_EVENT_PAGES:
-            raise CartrackBadResponse(what="vehicle events",
-                                      reason=f"no page count, and still full after {page} pages")
-        last_page = page + 1 if len(data) >= limit else page
+        # Without a page count, any page but an empty one may not be the last (CarTrack may serve
+        # fewer than `limit` per page): ask for the next one. The caller caps how many it reads.
+        digest = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+        return FleetEventsPage(items=items, last_page=page + 1 if data else page, counted=False,
+                               digest=digest, unreadable=unreadable)
     try:
         last_page = int(last_page)
     except (TypeError, ValueError):

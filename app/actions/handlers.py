@@ -1,7 +1,8 @@
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -55,6 +56,8 @@ RETRY_WAIT_ALLOWANCE_SECONDS = 30
 # The lock outlives the runner's limit for a run, after which the runner cancels it. So a run's lock
 # never expires while the run is alive, and the run never releases a lock a later run has taken.
 RUN_LOCK_TTL_MARGIN_SECONDS = 60
+# Time left for releasing the lock: the Redis retries of the delete (REDIS_RETRY) wait about 30 s in all.
+RUN_LOCK_RELEASE_SECONDS = 45
 # Each run stops this far short of now, so events CarTrack is still taking in (which would shift
 # event pages between requests) are read on the next run rather than half-read on this one.
 SETTLE_MARGIN = timedelta(minutes=1)
@@ -78,6 +81,11 @@ FLEET_API_WINDOW = timedelta(minutes=15)
 # last read are not requested, and positions older than the cursor are never sent, however far back.
 REREAD_ALLOWANCE = timedelta(minutes=60)
 FLEET_API_PAGE_SIZE = 200
+# How many pages of one window are read when CarTrack gives no page count (see client.FleetEventsPage).
+MAX_UNCOUNTED_EVENT_PAGES = 50
+# How long after a window has passed a vehicle's status fix its event still counts as possibly to
+# come: CarTrack may show a fix in the status before the matching event can be read.
+FIX_EVENT_GRACE = timedelta(minutes=15)
 # Vehicles whose routes are fetched at once on the legacy API.
 VEHICLE_CONCURRENCY = 10
 OBSERVATIONS_BATCH_SIZE = 200
@@ -235,6 +243,7 @@ async def action_pull_observations(integration: Integration, action_config: Pull
     # A run may take up to MAX_ACTION_EXECUTION_TIME, longer than the schedule's 5 minutes. Two runs
     # at once would read the same cursors and send the same positions twice, so the later one stands
     # down. The TTL frees the lock should a run die without releasing it.
+    locked_at = time.monotonic()
     if not await state_manager.set_if_absent(integration_id, PULL_OBSERVATIONS_ACTION_ID,
                                              ttl_seconds=settings.MAX_ACTION_EXECUTION_TIME
                                              + RUN_LOCK_TTL_MARGIN_SECONDS,
@@ -246,8 +255,17 @@ async def action_pull_observations(integration: Integration, action_config: Pull
                                         lookback_minutes=action_config.lookback_minutes)
     finally:
         try:
-            await state_manager.delete_state(integration_id, PULL_OBSERVATIONS_ACTION_ID,
-                                             source_id=RUN_LOCK_SOURCE_ID)
+            # The lock holds no owner, so only release it while it cannot expire before the delete is
+            # done: later, a later run may hold the lock, and deleting it would let a third run overlap
+            # that one. That still covers a run the runner cancels at its limit, whose clean-up takes
+            # a few seconds past it.
+            release_by = settings.MAX_ACTION_EXECUTION_TIME + RUN_LOCK_TTL_MARGIN_SECONDS - RUN_LOCK_RELEASE_SECONDS
+            if time.monotonic() - locked_at < release_by:
+                await state_manager.delete_state(integration_id, PULL_OBSERVATIONS_ACTION_ID,
+                                                 source_id=RUN_LOCK_SOURCE_ID)
+            else:
+                logger.info("Pull for integration %s outran its time limit; its lock is left to expire.",
+                            integration_id)
         except Exception:
             # Keep the run's own result or error. The lock's TTL frees it anyway.
             logger.exception("Could not release the pull lock for integration %s; it expires on its own.",
@@ -286,6 +304,17 @@ async def _pull_observations(integration_id: str, base_url: str, username: str, 
             logger.exception("Could not report the skipped CarTrack points for integration %s.", integration_id)
 
 
+class ReadProgress(NamedTuple):
+    """How far a vehicle's positions have been read, beyond its cursor."""
+    # Where the last read stopped.
+    checked_through: Optional[datetime] = None
+    # The Fleet API status fix counted as read.
+    fix: Optional[datetime] = None
+    # Whether that read reached the end of its run. Until one has, the vehicle is still catching up
+    # and carries on from where it stopped, without the re-read allowance (see REREAD_ALLOWANCE).
+    caught_up: bool = True
+
+
 class _ObservationsPuller:
     """One run of pull_observations for one integration."""
 
@@ -302,9 +331,17 @@ class _ObservationsPuller:
         self.unreadable_points = 0
         # Per registration, the times of the points skipped (a set: windows and pages can repeat one).
         self.future_points: Dict[str, Set[datetime]] = {}
+        # Fleet API windows whose events ran past MAX_UNCOUNTED_EVENT_PAGES without a page count.
+        self.capped_windows: List[Tuple[datetime, datetime]] = []
         self.latest_believable = end_at + SETTLE_MARGIN + CLOCK_AHEAD_ALLOWANCE
 
     async def report_skipped_points(self):
+        if self.capped_windows:
+            await self.warn(f"CarTrack gave no page count for the events of {len(self.capped_windows)} windows, "
+                            f"which ran to {MAX_UNCOUNTED_EVENT_PAGES} pages without an empty one; any events "
+                            "past those pages were not read, and are skipped for good",
+                            {"windows": [f"{start.isoformat()} to {end.isoformat()}"
+                                         for start, end in self.capped_windows[:20]]})
         if self.unreadable_points:
             await self.warn(f"{self.unreadable_points} track points from CarTrack could not be read or had "
                             "coordinates out of range, and were skipped. If every point is affected, CarTrack "
@@ -344,28 +381,43 @@ class _ObservationsPuller:
     # change), counts as outstanding while no event moves its cursor, and would otherwise hold every
     # run's start back at its cursor or the lookback limit.
 
-    async def load_read_progress(self, registration: str) -> Tuple[Optional[datetime], Optional[datetime]]:
-        """Where the last read of a vehicle's events stopped, and the status fix it had then."""
+    async def load_read_progress(self, registration: str) -> ReadProgress:
         state = await state_manager.get_state(self.integration_id, CHECKED_THROUGH_ACTION_ID,
                                               source_id=registration)
-        return _read_time(state, "checked_through"), _read_time(state, "fix")
+        return ReadProgress(_read_time(state, "checked_through"), _read_time(state, "fix"),
+                            state.get("caught_up") is not False)
 
-    async def save_read_progress(self, registration: str, previous: Tuple[Optional[datetime], Optional[datetime]],
-                                 checked_through: datetime, fix: Optional[datetime]
-                                 ) -> Tuple[datetime, Optional[datetime]]:
+    async def save_read_progress(self, registration: str, previous: ReadProgress, checked_through: datetime,
+                                 fix: Optional[datetime]) -> ReadProgress:
         """Save where a read of a vehicle stopped, never moving it back from `previous` (a read can start
         before the last one stopped), and the fix it reached, keeping the previous one when it reached
         none; return what was saved. A fix reached is saved even if older than the previous one, as
         CarTrack may correct a fix backwards: keeping the newer one would hide every fix until then."""
-        previous_through, previous_fix = previous
-        if previous_through is not None and previous_through > checked_through:
-            checked_through = previous_through
-        if fix is None:
-            fix = previous_fix
+        if previous.checked_through is not None and previous.checked_through >= checked_through:
+            checked_through, caught_up = previous.checked_through, previous.caught_up
+        else:
+            # Within the allowance of the run's end: the next run's re-read then covers the rest, so
+            # a run that fails near its end keeps the allowance rather than resume exactly here.
+            caught_up = checked_through >= self.end_at - REREAD_ALLOWANCE
+        progress = ReadProgress(checked_through, fix or previous.fix, caught_up)
         await state_manager.set_state(self.integration_id, CHECKED_THROUGH_ACTION_ID,
-                                      {"checked_through": checked_through.isoformat(),
-                                       "fix": fix.isoformat() if fix else None}, source_id=registration)
-        return checked_through, fix
+                                      {"checked_through": progress.checked_through.isoformat(),
+                                       "fix": progress.fix.isoformat() if progress.fix else None,
+                                       "caught_up": progress.caught_up}, source_id=registration)
+        return progress
+
+    async def start_reread(self, registration: str, progress: ReadProgress, read_from: datetime) -> ReadProgress:
+        """Before a read that starts behind where the last one stopped, save the vehicle as catching
+        up: should this read stop before it gets back there (failed, or cancelled at the time limit),
+        the next one resumes there rather than re-read the same span again, which could repeat for good."""
+        if not progress.caught_up or progress.checked_through is None or read_from >= progress.checked_through:
+            return progress
+        progress = progress._replace(caught_up=False)
+        await state_manager.set_state(self.integration_id, CHECKED_THROUGH_ACTION_ID,
+                                      {"checked_through": progress.checked_through.isoformat(),
+                                       "fix": progress.fix.isoformat() if progress.fix else None,
+                                       "caught_up": False}, source_id=registration)
+        return progress
 
     async def send(self, registration: str, vehicle_id: Optional[str], route_items: List[RouteItem]) -> int:
         """Send a vehicle's positions to Gundi, oldest first, moving its cursor after each batch, so a
@@ -465,11 +517,11 @@ class _ObservationsPuller:
         cursor = await self.load_cursor(registration)
         progress = await self.load_read_progress(registration)
         window_start = max(cursor or self.lookback_limit, self.lookback_limit)
-        read_to = progress[0]
-        if read_to is not None:
+        if progress.checked_through is not None:
             # A vehicle whose fixes are not positions never moves its cursor: carry on near where its
             # last read stopped rather than re-read the whole lookback each run (see REREAD_ALLOWANCE).
-            window_start = max(window_start, read_to - REREAD_ALLOWANCE)
+            allowance = REREAD_ALLOWANCE if progress.caught_up else timedelta(0)
+            window_start = max(window_start, progress.checked_through - allowance)
         # The vehicle list gives each vehicle's latest fix. When it shows nothing newer than the
         # cursor, only the latest window is checked, so a parked vehicle costs one route request per
         # run rather than its whole lookback. Should that window hold anything new after all (the list
@@ -489,6 +541,7 @@ class _ObservationsPuller:
             if not latest_items:
                 return 0
             span_end = latest_window_start
+        progress = await self.start_reread(registration, progress, window_start)
         sent = 0
         while window_start < span_end:
             window_end = min(window_start + LEGACY_API_WINDOW, span_end)
@@ -536,14 +589,16 @@ class _ObservationsPuller:
             return max(cursors[registration] or self.lookback_limit, self.lookback_limit)
 
         def floor(registration):
-            read_to, _ = progress[registration]
+            read_to, _, caught_up = progress[registration]
             if read_to is None:
                 return cursor_floor(registration)
-            if registration in fixes:
+            if registration in fixes and caught_up:
                 # From the cursor, so a position CarTrack took in late is still found, but within the
                 # allowance before the last read rather than as far back as the lookback.
                 return max(cursor_floor(registration), read_to - REREAD_ALLOWANCE)
-            # Without a fix nothing says the vehicle has anything new: carry on where the last read stopped.
+            # Without a fix nothing says the vehicle has anything new; and a vehicle still catching up
+            # must move on, or a catch-up that reads no more than the allowance per run never ends:
+            # carry on where the last read stopped.
             return max(cursor_floor(registration), read_to)
 
         def is_behind(registration):
@@ -553,7 +608,7 @@ class _ObservationsPuller:
             # that is not a position (e.g. an ignition change) never moves the cursor, so it would
             # otherwise count as new on every run. A position taken in late changes the fix. Any change
             # counts, not only a later fix, so a fix CarTrack corrects backwards is still read.
-            fix_at, (_, fix_read) = fixes[registration], progress[registration]
+            fix_at, fix_read = fixes[registration], progress[registration].fix
             return fix_at > cursor_floor(registration) and (fix_read is None or fix_at != fix_read)
 
         # Cursors are per vehicle, so start from the vehicle that is furthest behind among those
@@ -580,12 +635,16 @@ class _ObservationsPuller:
         covered = {registration for registration in vehicles if floor(registration) >= window_start}
         # The vehicles that start runs: once a window is read, it need not be read again for them.
         covered_behind = [registration for registration in behind if registration in covered]
+        for registration in covered_behind:
+            progress[registration] = await self.start_reread(registration, progress[registration],
+                                                             floor(registration))
         while window_start < self.end_at:
             window_end = min(window_start + FLEET_API_WINDOW, self.end_at)
 
             # Read every page before using any of it: page order is not documented, and the
             # cursors must only move forward once the whole window is in hand.
             route_items: Dict[str, List[RouteItem]] = {}
+            page_digests = set()
             page = 1
             while True:
                 events = await _call_with_retries(
@@ -593,6 +652,10 @@ class _ObservationsPuller:
                     attempts=FLEET_EVENTS_RETRY_ATTEMPTS, request_timeout=client.FLEET_EVENTS_TIMEOUT,
                     start_at=window_start, end_at=window_end, account_tz=account_tz,
                     page=page, limit=FLEET_API_PAGE_SIZE)
+                if not events.counted:
+                    if events.digest in page_digests:
+                        break  # the same page again: the endpoint ignores `page`, and this was all
+                    page_digests.add(events.digest)
                 self.unreadable_points += events.unreadable
                 for item in events.items:
                     registration = item.o_registration
@@ -601,6 +664,11 @@ class _ObservationsPuller:
                             and self.believable(item):
                         route_items.setdefault(registration, []).append(item)
                 if page >= events.last_page:
+                    break
+                if not events.counted and page >= MAX_UNCOUNTED_EVENT_PAGES:
+                    # Sent rather than failed: failing would hit this window on every run, and stall
+                    # the pull here for good. Reported once, at the end of the run.
+                    self.capped_windows.append((window_start, window_end))
                     break
                 page += 1
 
@@ -612,14 +680,17 @@ class _ObservationsPuller:
                 cursors[registration] = items[-1].o_event_ts
             # Saved per window, so a run the runner cancels part-way still moves these vehicles on.
             for registration in covered_behind:
-                # The fix counts as read only once a window has reached it (the run stops short of now,
-                # and may be cancelled part-way); until then keep the one read before. A fix a little
-                # ahead of now (CarTrack's clock running fast) is reached by a later run. One too far
-                # ahead to be believed no window will reach soon: it counts once the last window is read,
-                # rather than keep every run reading this vehicle again until then.
-                fix = fixes.get(registration)
-                reached = fix is not None and (fix <= window_end or (window_end >= self.end_at
-                                                                and fix > self.latest_believable))
+                # The fix counts as read once the cursor has reached it, or once a window passed it
+                # FIX_EVENT_GRACE ago (a fix that is not a position never moves the cursor, but its event
+                # may also just not be readable yet); until then keep the one read before, so the vehicle
+                # is read again. The run stops short of now and may be cancelled part-way, so a fix a
+                # little ahead of now (CarTrack's clock running fast) is reached by a later run. One too
+                # far ahead to be believed no window will reach soon: it counts once the last window is
+                # read, rather than keep every run reading this vehicle again until then.
+                fix, cursor = fixes.get(registration), cursors[registration]
+                reached = fix is not None and ((cursor is not None and cursor >= fix)
+                                               or fix <= window_end - FIX_EVENT_GRACE
+                                               or (window_end >= self.end_at and fix > self.latest_believable))
                 progress[registration] = await self.save_read_progress(
                     registration, progress[registration], window_end, fix if reached else None)
 
