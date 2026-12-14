@@ -2552,3 +2552,9 @@ async def test_a_read_that_does_not_pass_the_last_one_keeps_its_progress(state, 
     saved = await puller.save_read_progress("ABC123", previous, previous.checked_through - earlier, None)
 
     assert saved == previous
+
+
+def test_type_description_defaults_to_the_portal_text():
+    from app import settings
+
+    assert settings.INTEGRATION_TYPE_DESCRIPTION == "Vehicle position, speed, ignition status and odometer readings from Cartrack."
